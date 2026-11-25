@@ -157,6 +157,7 @@ type Watch = {
   chat_id: number;
   t3_thread: string;
   webhook_url: string;
+  include_message_text: number;
   last_seen_rowid: number;
   expires_at: number;
   wakes: number;
@@ -165,7 +166,15 @@ type Watch = {
   last_error: string | null;
   error_count: number;
 };
-type WakePayload = { chatId: number; latestRowId: number; messagesText: string; source: "conversation"; key: string };
+type WakePayload = {
+  chatId: number;
+  latestRowId: number;
+  afterRowId: number;
+  messageCount: number;
+  messagesText?: string;
+  source: "conversation";
+  key: string;
+};
 
 const maxActiveWatches = 30;
 const maxWakesPerWatch = 20;
@@ -194,6 +203,7 @@ const WatchSummary = object({
   chatId: number(),
   t3Thread: string(),
   lastSeenRowId: number(),
+  includeMessageText: boolean(),
   expiresAt: string(),
   wakes: number(),
   lastPolledAt: json(),
@@ -207,6 +217,7 @@ const toWatchSummary = (watch: Watch) => ({
   chatId: watch.chat_id,
   t3Thread: watch.t3_thread,
   lastSeenRowId: watch.last_seen_rowid,
+  includeMessageText: Boolean(watch.include_message_text),
   expiresAt: new Date(watch.expires_at).toISOString(),
   wakes: watch.wakes,
   lastPolledAt: isoOrNull(watch.last_polled_at),
@@ -225,35 +236,39 @@ async function currentCursorOfChat(ctx: WriteContext, chatId: number) {
 const watchConversation = mutation(
   {
     description:
-      "Wake a T3 thread when someone else sends a message in a Messages chat. chatId is a chat id from list_chats. webhookUrl is the URL of a T3 webhook task (schedule_task, type webhook) bound to that T3 thread; it is a secret, stored only here and never returned. Every minute, messages newer than sinceRowId (default: the newest message now) are sent to it in one batch, skipping messages sent from this Mac's own account and tapbacks. Calling again renews the watch. It ends after `hours`, 20 deliveries, or when the webhook task is deleted.",
+      "Wake a T3 thread when someone else sends a message in a Messages chat. chatId is a chat id from list_chats. webhookUrl is the URL of a T3 webhook task (schedule_task, type webhook) bound to that T3 thread; it is a secret, stored only here and never returned. The app checks once per minute for replies after sinceRowId (default: the newest message now). Set includeMessageText to false to wake with chatId, afterRowId, latestRowId and messageCount, then read replies with get_new_messages. The default includes message text for new watches. Calling again renews the watch and preserves its payload setting unless you supply includeMessageText. It ends after `hours`, 20 deliveries, or when the webhook task is deleted.",
     input: object({
       chatId: number(),
       t3Thread: string({ minLength: 1 }),
       webhookUrl: string({ minLength: 1 }),
       hours: number().default(72),
       sinceRowId: number().optional(),
+      includeMessageText: boolean().optional(),
     }),
     output: WatchSummary,
   },
-  async (ctx: WriteContext, { chatId, t3Thread, webhookUrl, hours, sinceRowId }) => {
+  async (ctx: WriteContext, { chatId, t3Thread, webhookUrl, hours, sinceRowId, includeMessageText }) => {
     requireT3WebhookUrl(webhookUrl);
     const lastSeenRowId = sinceRowId ?? (await currentCursorOfChat(ctx, chatId));
     const now = Date.now();
     const expiresAt = now + Math.min(Math.max(hours, 1), maxWatchHours) * 3_600_000;
+    const messageTextSetting = includeMessageText === undefined ? null : Number(includeMessageText);
     const { others } = ctx.sql.exec<{ others: number }>(`SELECT COUNT(*) AS others FROM watches WHERE expires_at > ? AND NOT (${watchKey})`, now, chatId, t3Thread).one();
     if (others >= maxActiveWatches) throw new Error(`Already watching ${maxActiveWatches} Messages chats; unwatch one first.`);
     return toWatchSummary(
       ctx.sql
         .exec<Watch>(
-          `INSERT INTO watches (chat_id, t3_thread, webhook_url, last_seen_rowid, expires_at, wakes) VALUES (?, ?, ?, ?, ?, 0)
+          `INSERT INTO watches (chat_id, t3_thread, webhook_url, last_seen_rowid, expires_at, include_message_text) VALUES (?, ?, ?, ?, ?, COALESCE(?, 1))
            ON CONFLICT (chat_id, t3_thread) DO UPDATE SET webhook_url = excluded.webhook_url, expires_at = excluded.expires_at, wakes = 0,
-             last_error = NULL, error_count = 0
+             include_message_text = COALESCE(?, watches.include_message_text), last_error = NULL, error_count = 0
            RETURNING *`,
           chatId,
           t3Thread,
           webhookUrl,
           lastSeenRowId,
           expiresAt,
+          messageTextSetting,
+          messageTextSetting,
         )
         .one(),
     );
@@ -316,13 +331,16 @@ async function pollWatch(ctx: WriteContext, account: ServerAccount, watch: Watch
     return "idle";
   }
   const latestRowId = received[received.length - 1].id;
-  const response = await postWake(ctx, watch.webhook_url, {
+  const payload: WakePayload = {
     chatId: watch.chat_id,
+    afterRowId: watch.last_seen_rowid,
     latestRowId,
-    messagesText: received.map(describeMessage).join("\n"),
+    messageCount: received.length,
     source: "conversation",
     key: `${watch.chat_id}:${latestRowId}`,
-  });
+  };
+  if (watch.include_message_text) payload.messagesText = received.map(describeMessage).join("\n");
+  const response = await postWake(ctx, watch.webhook_url, payload);
   if (response.gone || (response.ok && watch.wakes + 1 >= maxWakesPerWatch)) {
     ctx.sql.exec(`DELETE FROM watches WHERE ${watchKey}`, ...key);
     return response.ok ? "delivered" : "ended";
@@ -417,7 +435,7 @@ export default defineApp(
             "queries.* and mutations.send_message take { accountId, input }; the watch tools take plain input.",
             "Find a chat's numeric id with queries.list_chats or queries.search_messages before reading or sending. Keep limits small: message content is private.",
             "mutations.send_message only ever sends iMessage. Never send unless the user asked for that message to that recipient, and never send a test message.",
-            "When your message expects a reply, call watchConversation with a T3 webhook task URL bound to your thread, and unwatchConversation once the reply is handled. Never return or print the webhook URL.",
+            "When you need a reply, follow the imessage skill to set up watchConversation and wake your T3 thread with a compact batch.",
           ].join("\n"),
         },
       ),

@@ -34,14 +34,28 @@ message is not sent twice.
 
 ## Wait for a reply
 
-When your message expects an answer, watch for it in the same turn: create a T3
-webhook task bound to your thread (`schedule_task`, type webhook, dedupe
-replayKey `{{body.key}}`), then call `watchConversation` with the chat's id, your
-T3 thread id and the webhook URL. Every minute, messages other people sent after
-the watch started are posted to the webhook in one batch. `listWatches` shows
-watches and their last poll; `unwatchConversation` ends one. Unwatch and delete
-the webhook task once the reply is handled. Never return or print the webhook
-URL. Subagents never watch.
+When you need to act on replies in a chat, set up a watch in the same turn.
+
+1. Look for an existing watch for this chat with `listWatches` and your T3
+   thread ID. Reuse it if it covers the replies you need.
+2. For a new watch, check `watchHealth` if Messages has not been read in this
+   turn. Once it is readable, create a T3 webhook task with `schedule_task`. Set
+   `bindToCurrentThread: true` and use dedupe replayKey `{{body.key}}`. In the
+   wake prompt, pass the chat ID, cursor range and event key. Call
+   `watchConversation` with the chat ID, your T3 thread ID, the webhook URL,
+   and `includeMessageText: false`. Pass `sinceRowId` if you already have a
+   cursor from before the reply could arrive. Verify the watch with `listWatches`.
+   If setup failed and the watch is absent, delete its unused webhook task.
+   Never print or return the webhook URL.
+3. On a wake, use Executor `execute` to call `queries.get_new_messages` with `chat_id` from `chatId`,
+   `after_rowid` from `afterRowId`, and `limit: 200`. Keep replies with
+   `id <= latestRowId` and `is_from_me: false` inside the program. Return only
+   the fields needed for the current task.
+4. When you have handled the expected replies, call `unwatchConversation`
+   and delete its webhook task.
+
+The app checks for matching replies every minute. Use `listWatches` to inspect
+the last poll and expiry. Subagents never watch.
 
 ## Failures
 
