@@ -174,7 +174,10 @@ type Watcher = {
   error_count: number;
   last_delivery_error: string | null;
   created_at: number;
+  idempotency_key: string | null;
+  extra_targets: string;
 };
+type Target = { chatId: number | null; sender: string | null };
 type EventState = "pending" | "awaiting_ack" | "acked" | "exhausted";
 type WatcherEvent = {
   watcher_id: string;
@@ -245,6 +248,27 @@ function normalizeSender(sender: string) {
 
 function targetOf(chatId: number | undefined, sender: string | undefined) {
   return [chatId === undefined ? null : `chat:${chatId}`, sender === undefined ? null : `sender:${sender}`].filter(Boolean).join("|");
+}
+
+function threadKey(t3Thread: unknown) {
+  if (typeof t3Thread === "string" && t3Thread.trim()) return t3Thread.trim();
+  const threadId = t3Thread && typeof t3Thread === "object" ? (t3Thread as Record<string, unknown>).threadId : undefined;
+  if (typeof threadId === "string" && threadId.trim()) return threadId.trim();
+  throw new Error("t3Thread must be a T3 thread id or {environmentId, threadId}.");
+}
+
+function targetsOf(watch: Watcher): Target[] {
+  return [{ chatId: watch.chat_id, sender: watch.sender }, ...(JSON.parse(watch.extra_targets) as Target[])];
+}
+
+function singleChatOf(targets: Target[]) {
+  const chats = new Set(targets.map((target) => target.chatId));
+  const [only] = chats;
+  return chats.size === 1 && only !== null ? only : undefined;
+}
+
+function requireChatIds(chatIds: readonly number[]) {
+  for (const chatId of chatIds) if (!Number.isInteger(chatId)) throw new Error("chatId must be a chat id from queries.list_chats.");
 }
 
 function requireRoomFor(ctx: WriteContext, t3Thread: string, target: string, now: number) {
@@ -330,6 +354,8 @@ const watcherFields = {
   lastDeliveryError: json(),
   expiresAt: string(),
   createdAt: string(),
+  idempotencyKey: json(),
+  targets: array(object({ chatId: json(), sender: json() })),
   deliveries: object({ pending: number(), awaitingAck: number(), exhausted: number(), lastAckAt: json() }),
 };
 const WatcherRow = object(watcherFields);
@@ -361,6 +387,8 @@ function toWatcherRow(sql: Context["sql"], watch: Watcher, now: number) {
     lastDeliveryError: watch.last_delivery_error,
     expiresAt: new Date(watch.expires_at).toISOString(),
     createdAt: new Date(watch.created_at).toISOString(),
+    idempotencyKey: watch.idempotency_key,
+    targets: targetsOf(watch),
     deliveries: { pending: counts.pending, awaitingAck: counts.awaiting, exhausted: counts.exhausted, lastAckAt: isoOrNull(counts.last_ack) },
   };
 }
@@ -373,9 +401,10 @@ const createWatcher = mutation(
       "The same t3Thread with the same chatId and sender is the same watcher: calling again is safe, returns created:false, keeps its id and cursor, and renews it for `hours` (default 72, at most 168). Renewal also re-queues wakes that ended because the webhook was gone. A new watcher starts at sinceRowId, default the newest message now.",
       "requireAck defaults to true. The app stores each matching batch durably before posting it, and T3 accepting the post only proves delivery. The wake is re-sent (after 15 min, backing off to 8 h, 8 attempts in all, and on a 1 min to 6 h ladder when the post fails) until the receiving run calls watches.ack({ id: body.watcherId, keys: [body.eventKey] }) after it has handled the replies durably. Handle each eventKey once; deliveryKey changes on every attempt so T3 runs each re-send. A wake never acked ends as exhausted, shown by watches.list and watches.pending. Set requireAck:false only for a receiver that cannot call this app; it then behaves like watchConversation and ends after 20 wakes.",
       "Wakes carry no message text. Read the replies with queries.get_new_messages using chat_id = chatId and after_rowid = afterRowId, keeping is_from_me false and id <= latestRowId.",
+      "t3Thread is the thread id or {environmentId, threadId}; both forms name the same watcher. Pass an idempotencyKey you pick, such as your thread id plus a purpose: retrying a timed-out create with it returns the same watcher, and the same key for a different thread, target or requireAck is refused. watches.subscribe adds chats or senders to an existing watcher.",
     ].join(" "),
     input: object({
-      t3Thread: string({ minLength: 1 }),
+      t3Thread: json(),
       webhookUrl: string({ minLength: 1 }),
       chatId: number().optional(),
       sender: string({ minLength: 1 }).optional(),
@@ -383,30 +412,37 @@ const createWatcher = mutation(
       requireAck: boolean().default(true),
       hours: number().default(72),
       sinceRowId: number().optional(),
+      idempotencyKey: string({ minLength: 1 }).optional(),
     }),
     output: object({ ...watcherFields, created: boolean() }),
   },
   async (ctx: WriteContext, input) => {
+    const t3Thread = threadKey(input.t3Thread);
     const chatId = input.chatId ?? undefined;
     const sender = input.sender ? normalizeSender(input.sender) || undefined : undefined;
     if (chatId === undefined && sender === undefined) throw new Error("Pass chatId, sender, or both.");
-    if (chatId !== undefined && !Number.isInteger(chatId)) throw new Error("chatId must be a chat id from queries.list_chats.");
+    if (chatId !== undefined) requireChatIds([chatId]);
     requireT3WebhookUrl(input.webhookUrl);
     const target = targetOf(chatId, sender);
-    const existing = ctx.sql.exec<Watcher>("SELECT * FROM watchers WHERE t3_thread = ? AND target = ?", input.t3Thread, target).toArray()[0];
+    const idempotencyKey = input.idempotencyKey ?? null;
+    const keyed = idempotencyKey === null ? undefined : ctx.sql.exec<Watcher>("SELECT * FROM watchers WHERE idempotency_key = ?", idempotencyKey).toArray()[0];
+    if (keyed && (keyed.t3_thread !== t3Thread || keyed.target !== target || Boolean(keyed.require_ack) !== input.requireAck))
+      throw new Error(`idempotencyKey already names watcher ${keyed.id} with a different t3Thread, target or requireAck.`);
+    const existing = ctx.sql.exec<Watcher>("SELECT * FROM watchers WHERE t3_thread = ? AND target = ?", t3Thread, target).toArray()[0];
     const lastSeenRowId = existing ? existing.last_seen_rowid : (input.sinceRowId ?? (await startingCursor(ctx, chatId)));
     if (!existing && input.sinceRowId !== undefined && chatId !== undefined) await callMessages(ctx, firstAccount(ctx), "get_chat", { chat_id: chatId });
     const now = Date.now();
-    requireRoomFor(ctx, input.t3Thread, target, now);
+    requireRoomFor(ctx, t3Thread, target, now);
     const row = ctx.sql
       .exec<Watcher>(
-        `INSERT INTO watchers (id, t3_thread, target, chat_id, sender, label, webhook_url, require_ack, include_message_text, last_seen_rowid, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+        `INSERT INTO watchers (id, t3_thread, target, chat_id, sender, label, webhook_url, require_ack, include_message_text, last_seen_rowid, expires_at, created_at, idempotency_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
          ON CONFLICT (t3_thread, target) DO UPDATE SET webhook_url = excluded.webhook_url, expires_at = excluded.expires_at, require_ack = excluded.require_ack,
-           include_message_text = 0, enabled = 1, label = COALESCE(excluded.label, watchers.label), last_error = NULL, error_count = 0, last_delivery_error = NULL
+           include_message_text = 0, enabled = 1, label = COALESCE(excluded.label, watchers.label), last_error = NULL, error_count = 0, last_delivery_error = NULL,
+           idempotency_key = COALESCE(watchers.idempotency_key, excluded.idempotency_key)
          RETURNING *`,
         newWatcherId(),
-        input.t3Thread,
+        t3Thread,
         target,
         chatId ?? null,
         sender ?? null,
@@ -416,6 +452,7 @@ const createWatcher = mutation(
         lastSeenRowId,
         expiresAtFor(input.hours),
         now,
+        idempotencyKey,
       )
       .one();
     reviveAfterRenewal(ctx, row.id, now);
@@ -427,10 +464,11 @@ const listWatchers = query(
   {
     description:
       "List Messages watchers, optionally one T3 thread's: id, filters (chatId, sender), label, enabled, expired, requireAck, wakes, lastEventAt, poll health (lastPolledAt, lastOkAt, lastError, errorCount), lastDeliveryError and deliveries.pending (stored, not yet accepted by T3), deliveries.awaitingAck (accepted, waiting for watches.ack), deliveries.exhausted (never acked; see watches.pending), deliveries.lastAckAt. An expired watcher stays listed until its open wakes finish. Never returns webhook URLs or message text.",
-    input: object({ t3Thread: string().optional() }),
+    input: object({ t3Thread: json().optional() }),
     output: array(WatcherRow),
   },
-  async (ctx: Context, { t3Thread }) => {
+  async (ctx: Context, input) => {
+    const t3Thread = input.t3Thread === undefined || input.t3Thread === null ? undefined : threadKey(input.t3Thread);
     const now = Date.now();
     return ctx.sql
       .exec<Watcher>("SELECT * FROM watchers WHERE (? IS NULL OR t3_thread = ?) ORDER BY created_at", t3Thread ?? null, t3Thread ?? null)
@@ -452,14 +490,50 @@ const deleteWatcherTool = mutation(
   },
 );
 
+const subscribeWatcher = mutation(
+  {
+    description:
+      "Add targets to an existing watcher by id without touching its webhookUrl or cursor: each chatId wakes on any message in that chat, each sender on any message from that handle in any chat. A message wakes the watcher when it matches any of its targets. Returns the watcher row with its targets.",
+    input: object({ id: string({ minLength: 1 }), chatIds: array(number()).optional(), senders: array(string({ minLength: 1 })).optional() }),
+    output: WatcherRow,
+  },
+  async (ctx: WriteContext, { id, chatIds = [], senders = [] }) => {
+    if (chatIds.length === 0 && senders.length === 0) throw new Error("Pass chatIds, senders, or both.");
+    requireChatIds(chatIds);
+    const watch = ctx.sql.exec<Watcher>("SELECT * FROM watchers WHERE id = ?", id).toArray()[0];
+    if (!watch) throw new Error(`No such watcher: ${id}.`);
+    const account = firstAccount(ctx);
+    for (const chatId of chatIds) await callMessages(ctx, account, "get_chat", { chat_id: chatId });
+    const added: Target[] = [
+      ...chatIds.map((chatId) => ({ chatId, sender: null })),
+      ...senders.map((sender) => ({ chatId: null, sender: normalizeSender(sender) })).filter((target) => target.sender !== ""),
+    ];
+    const row = ctx.sql.transaction((tx) => {
+      const current = tx.exec<Watcher>("SELECT * FROM watchers WHERE id = ?", id).toArray()[0];
+      if (!current) throw new Error(`No such watcher: ${id}.`);
+      const extras = JSON.parse(current.extra_targets) as Target[];
+      const known = new Set(targetsOf(current).map((target) => `${target.chatId}|${target.sender}`));
+      for (const target of added) {
+        const key = `${target.chatId}|${target.sender}`;
+        if (!known.has(key)) extras.push(target);
+        known.add(key);
+      }
+      return tx.exec<Watcher>("UPDATE watchers SET extra_targets = ? WHERE id = ? RETURNING *", JSON.stringify(extras), id).one();
+    });
+    return toWatcherRow(ctx.sql, row, Date.now());
+  },
+);
+
 const ackWatcherEvents = mutation(
   {
     description:
       "Acknowledge wakes your thread has handled durably (answered, or written to your own record), so the watcher stops re-sending them. Pass the watcher's id (body.watcherId) or your t3Thread, not both, and keys = the body.eventKey of each handled wake. Safe to repeat: returns acked, alreadyAcked, and unknown (keys this scope never had). An ack after a wake was exhausted still closes it.",
-    input: object({ id: string({ minLength: 1 }).optional(), t3Thread: string({ minLength: 1 }).optional(), keys: array(string({ minLength: 1 })) }),
+    input: object({ id: string({ minLength: 1 }).optional(), t3Thread: json().optional(), keys: array(string({ minLength: 1 })) }),
     output: object({ acked: array(string()), alreadyAcked: array(string()), unknown: array(string()) }),
   },
-  async (ctx: WriteContext, { id, t3Thread, keys }) => {
+  async (ctx: WriteContext, input) => {
+    const { id, keys } = input;
+    const t3Thread = input.t3Thread === undefined || input.t3Thread === null ? undefined : threadKey(input.t3Thread);
     const scope = id ?? t3Thread;
     if (scope === undefined || (id !== undefined && t3Thread !== undefined)) throw new Error("Pass exactly one of id or t3Thread.");
     if (keys.length > maxAckKeys) throw new Error(`Ack at most ${maxAckKeys} keys at once.`);
@@ -626,18 +700,25 @@ const describeMessage = (message: MessageRow) => {
 async function newMessagesFor(ctx: WriteContext, account: ServerAccount, watch: Watcher) {
   const page = await callMessages(ctx, account, "get_new_messages", {
     after_rowid: watch.last_seen_rowid,
-    chat_id: watch.chat_id ?? undefined,
+    chat_id: singleChatOf(targetsOf(watch)),
     limit: maxMessagesPerPoll,
   });
   return { messages: page.messages as MessageRow[], nextRowId: page.next_rowid as number };
 }
 
 function matchingBatches(watch: Watcher, messages: MessageRow[]): Batch[] {
+  const targets = targetsOf(watch);
+  const onlyChat = singleChatOf(targets) ?? null;
   const byChat = new Map<number | null, MessageRow[]>();
   for (const message of messages) {
     if (message.is_from_me) continue;
-    if (watch.sender !== null && normalizeSender(message.sender) !== watch.sender) continue;
-    const chatId = watch.chat_id ?? (typeof message.chat_id === "number" ? message.chat_id : null);
+    const messageChat = typeof message.chat_id === "number" ? message.chat_id : onlyChat;
+    const messageSender = normalizeSender(message.sender);
+    const matches = targets.some(
+      (target) => (target.chatId === null || target.chatId === messageChat) && (target.sender === null || target.sender === messageSender),
+    );
+    if (!matches) continue;
+    const chatId = messageChat;
     byChat.set(chatId, [...(byChat.get(chatId) ?? []), message]);
   }
   return [...byChat].map(([chatId, rows]) => ({ chatId, afterRowId: watch.last_seen_rowid, latestRowId: rows[rows.length - 1].id, messages: rows }));
@@ -941,7 +1022,7 @@ export default defineApp(
           queries: await accountRouter(accounts, messageQueries, { signal: ctx.signal }),
           mutations: await accountRouter(accounts, messageMutations, { signal: ctx.signal }),
           watches: router(
-            { create: createWatcher, list: listWatchers, ack: ackWatcherEvents, delete: deleteWatcherTool, pending: pendingWatcherEvents },
+            { create: createWatcher, list: listWatchers, subscribe: subscribeWatcher, ack: ackWatcherEvents, delete: deleteWatcherTool, pending: pendingWatcherEvents },
             { title: "Watchers", description: "Wake a T3 thread on matching Messages replies, with acknowledgment so a failed run is woken again." },
           ),
           watchConversation,

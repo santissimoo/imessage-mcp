@@ -51,16 +51,22 @@ model turns. Never poll Messages yourself.
    `{{body.afterRowId}}`, `{{body.latestRowId}}` and `{{body.ackWith}}`. A
    field named only in prose arrives empty. Key dedupe on `deliveryKey`, never
    `key` or `eventKey`, or T3 drops every re-send.
-4. `watches.create` with your T3 thread ID, the webhook URL and `chatId`,
-   `sender` (a handle exactly as `queries.get_chat` lists it), or both. Leave
-   `requireAck` at its default of true. Pass `sinceRowId` if you already have
+4. `watches.create` with your T3 thread (its ID, or `{environmentId,
+   threadId}`), the webhook URL, an `idempotencyKey` you pick (your thread ID
+   plus a purpose) and `chatId`, `sender` (a handle exactly as
+   `queries.get_chat` lists it), or both. Leave `requireAck` at its default of
+   true. A retry with the same `idempotencyKey` returns the same watcher; the
+   same key for another thread, target or `requireAck` is refused. To watch
+   more chats or senders on the same wake, `watches.subscribe` adds them to the
+   watcher by `id`. Pass `sinceRowId` if you already have
    a cursor from before the reply could arrive. Read the row back: `enabled:
    true`, `lastError: null`. If setup failed and no watcher exists, delete the
    unused webhook task. Never print or return the webhook URL.
 5. On a wake, use Executor `execute` to call `queries.get_new_messages` with
    `chat_id` from `chatId` (omit it when `chatId` is null), `after_rowid` from
    `afterRowId` and `limit: 200`. Keep messages with `id <= latestRowId` and
-   `is_from_me: false`, and for a sender watcher only that sender. Return only
+   `is_from_me: false`, and only messages matching one of the watcher's
+   `targets`. Return only
    the fields the task needs. Handle each `eventKey` once: a re-send of a key
    you already handled only needs the ack.
 6. After the replies are handled durably (answered, or written to your own
