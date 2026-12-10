@@ -88,6 +88,292 @@ const Message = object({
 type MessageRow = { id: number; chat_id: unknown; sender: string; is_from_me: boolean; text: string; attachments_count: number };
 const Messages = object({ messages: array(Message) });
 
+type ChatRow = { id: number; name: string; identifier: string; guid: string; service: string; participants: string[]; last_message_at?: string | null };
+type AttachmentRow = { filename: string; transfer_name: string; mime_type: string; total_bytes: number; path: string };
+type FullMessage = MessageRow & { created_at: string; service: unknown; attachments?: AttachmentRow[] };
+
+const maxChatScan = 500;
+const maxSearchScan = 500;
+
+async function recentChats(ctx: ServerContext, account: ServerAccount) {
+  return (await callMessages(ctx, account, "list_chats", { limit: maxChatScan })).chats as ChatRow[];
+}
+
+function handleKey(handle: string) {
+  const trimmed = handle.trim();
+  if (trimmed.includes("@")) return trimmed.toLowerCase();
+  const digits = trimmed.replace(/\D/g, "");
+  return digits.length === 0 ? null : digits.slice(-10);
+}
+
+function requireHandleKeys(handles: readonly string[]) {
+  return handles.map((handle) => {
+    const key = handleKey(handle);
+    if (key === null) throw new Error(`"${handle}" is not a phone number or email. Contact names can't be resolved here: pass the handle, or find the chat with find_chats or search_messages.`);
+    return key;
+  });
+}
+
+function hasParticipants(chat: ChatRow, wanted: string[], exact: boolean) {
+  const keys = new Set(chat.participants.map(handleKey));
+  return wanted.every((key) => keys.has(key)) && (!exact || keys.size === new Set(wanted).size);
+}
+
+function chatByGuid(chats: ChatRow[], guid: string) {
+  const chat = chats.find((candidate) => candidate.guid === guid);
+  if (!chat) throw new Error(`No chat ${guid} among the ${maxChatScan} most recently active chats. find_chats lists them.`);
+  return chat;
+}
+
+function refuseUnreadOnly(unreadOnly: boolean) {
+  if (unreadOnly) throw new Error("unread_only is not supported: imessage-mcp does not read unread state.");
+}
+
+class RefTable {
+  private refs = new Map<string, string>();
+  constructor(private prefix: string) {}
+  ref(key: string) {
+    const existing = this.refs.get(key);
+    if (existing) return existing;
+    const created = `${this.prefix}${this.refs.size + 1}`;
+    this.refs.set(key, created);
+    return created;
+  }
+  entries() {
+    return [...this.refs];
+  }
+}
+
+function threadPage(chatsById: Map<number, ChatRow>, messages: FullMessage[], fallbackChat?: ChatRow) {
+  const chats = new RefTable("c");
+  const senders = new RefTable("s");
+  const senderServices = new Map<string, string>();
+  const page = messages.map((message) => {
+    const chat = (typeof message.chat_id === "number" ? chatsById.get(message.chat_id) : undefined) ?? fallbackChat;
+    let sender = "unknown";
+    if (message.is_from_me) sender = "me";
+    else if (message.sender) {
+      sender = senders.ref(message.sender);
+      if (typeof message.service === "string") senderServices.set(message.sender, message.service);
+    }
+    return {
+      chat: chat ? chats.ref(chat.guid) : "unknown",
+      sender,
+      date: message.created_at,
+      ...(message.text ? { body: message.text } : {}),
+      ...(message.attachments?.length
+        ? {
+            attachments: message.attachments.map((attachment, index) => ({
+              id: `${message.id}:${index}`,
+              filename: attachment.transfer_name || attachment.filename,
+              mime_type: attachment.mime_type,
+              size_bytes: attachment.total_bytes,
+              path: attachment.path,
+            })),
+          }
+        : {}),
+    };
+  });
+  const byGuid = new Map([...chatsById.values(), ...(fallbackChat ? [fallbackChat] : [])].map((chat) => [chat.guid, chat]));
+  return {
+    chats: chats.entries().map(([guid, local_ref]) => ({ chat_guid: guid, display_name: byGuid.get(guid)?.name ?? "", local_ref })),
+    messages: page,
+    senders: senders.entries().map(([handle, local_ref]) => ({ handle, local_ref, service: senderServices.get(handle) ?? "iMessage" })),
+  };
+}
+
+const ThreadPage = object({
+  chats: array(object({ chat_guid: string(), display_name: string(), local_ref: string() })),
+  messages: array(
+    object({
+      chat: string(),
+      sender: string(),
+      date: string(),
+      body: string().optional(),
+      attachments: array(object({ id: string(), filename: string(), mime_type: string(), size_bytes: number(), path: string() })).optional(),
+    }),
+  ),
+  senders: array(object({ handle: string(), local_ref: string(), service: string() })),
+  next_cursor: string().optional(),
+});
+
+const plusOneMs = (iso: string) => new Date(Date.parse(iso) + 1).toISOString();
+const earlier = (a: string | undefined, b: string | undefined) => (a === undefined ? b : b === undefined ? a : Date.parse(a) <= Date.parse(b) ? a : b);
+
+function readCursor(cursor: string | undefined) {
+  if (cursor === undefined) return { end: undefined, skip: new Set<number>() };
+  const [end, ids = ""] = cursor.split("|");
+  if (!end || Number.isNaN(Date.parse(end))) throw new Error("cursor must be a next_cursor from the previous call.");
+  return { end, skip: new Set(ids.split(",").filter(Boolean).map(Number)) };
+}
+
+async function chatsFor(ctx: ServerContext, account: ServerAccount, chatIds: number[], known: ChatRow[]) {
+  const byId = new Map(known.map((chat) => [chat.id, chat]));
+  for (const chatId of new Set(chatIds)) {
+    if (!byId.has(chatId)) byId.set(chatId, (await callMessages(ctx, account, "get_chat", { chat_id: chatId })) as unknown as ChatRow);
+  }
+  return byId;
+}
+
+async function resolveSendTarget(ctx: ServerContext, account: ServerAccount, input: { to?: string; chat_id?: number; chat_guid?: string; recipients?: readonly string[] }) {
+  const given = [input.to, input.chat_id, input.chat_guid, input.recipients].filter((value) => value !== undefined).length;
+  if (given !== 1) throw new Error("Pass exactly one of to, chat_id, chat_guid or recipients.");
+  if (input.to !== undefined) return { to: input.to };
+  if (input.chat_id !== undefined) return { chat_id: input.chat_id };
+  const chats = await recentChats(ctx, account);
+  if (input.chat_guid !== undefined) return { chat_id: chatByGuid(chats, input.chat_guid).id };
+  const recipients = input.recipients ?? [];
+  const keys = requireHandleKeys(recipients);
+  if (recipients.length === 1) return { to: recipients[0] };
+  const chat = chats.find((candidate) => hasParticipants(candidate, keys, true));
+  if (!chat) throw new Error("No existing chat has exactly those recipients, and imessage-mcp can't start a new group chat.");
+  return { chat_id: chat.id };
+}
+
+const findChats = (account: ServerAccount) =>
+  query(
+    {
+      description:
+        "Find recent Messages chats by participant (phone number or email), chat name or date range, among the 500 most recently active. Returns each chat's stable chat_guid for read_messages, search_messages and send_message. Each chats[].participants item references a participants[].local_ref. Contact names and unread_only are not supported.",
+      input: object({
+        participants: array(string({ minLength: 1 })).optional(),
+        exact_participants: boolean().default(false),
+        name: string().optional(),
+        from: string().optional(),
+        to: string().optional(),
+        unread_only: boolean().default(false),
+        limit: number().default(20),
+      }),
+      output: object({
+        chats: array(object({ chat_guid: string(), display_name: string(), last_message_date: string(), participants: array(string()), service: string() })),
+        has_more: boolean(),
+        participants: array(object({ handle: string(), local_ref: string() })),
+      }),
+    },
+    async (ctx: Context, input) => {
+      refuseUnreadOnly(input.unread_only);
+      const limit = Math.min(Math.max(input.limit, 1), 100);
+      const wanted = input.participants ? requireHandleKeys(input.participants) : [];
+      if (input.exact_participants && wanted.length === 0) throw new Error("exact_participants needs participants.");
+      const name = input.name?.trim().toLowerCase();
+      const from = input.from === undefined ? undefined : Date.parse(input.from);
+      const candidates = (await recentChats(ctx, account)).filter(
+        (chat) =>
+          (wanted.length === 0 || hasParticipants(chat, wanted, input.exact_participants)) &&
+          (!name || chat.name.toLowerCase().includes(name) || chat.identifier.toLowerCase().includes(name)) &&
+          (from === undefined || (chat.last_message_at ? Date.parse(chat.last_message_at) >= from : false)),
+      );
+      const matched: ChatRow[] = [];
+      for (const chat of candidates) {
+        if (matched.length > limit) break;
+        if (input.to !== undefined) {
+          const page = await callMessages(ctx, account, "get_history", { chat_id: chat.id, limit: 1, start: input.from, end: input.to });
+          if ((page.messages as unknown[]).length === 0) continue;
+        }
+        matched.push(chat);
+      }
+      const refs = new RefTable("p");
+      const chats = matched.slice(0, limit).map((chat) => ({
+        chat_guid: chat.guid,
+        display_name: chat.name,
+        last_message_date: chat.last_message_at ?? "",
+        participants: chat.participants.map((handle) => refs.ref(handle)),
+        service: chat.service,
+      }));
+      return { chats, has_more: matched.length > limit, participants: refs.entries().map(([handle, local_ref]) => ({ handle, local_ref })) };
+    },
+  );
+
+const readMessages = (account: ServerAccount) =>
+  query(
+    {
+      description:
+        "Read messages from one exact chat, newest first, by its chat_guid (from find_chats or search_messages). One page at a time: pass next_cursor back as cursor, with the same chat_guid, from and to. messages[].chat references chats[].local_ref, and messages[].sender references senders[].local_ref or is me or unknown. Attachments carry metadata and their local path on this Mac. unread_only is not supported.",
+      input: object({
+        chat_guid: string({ minLength: 1 }),
+        cursor: string().optional(),
+        from: string().optional(),
+        to: string().optional(),
+        limit: number().default(50),
+        unread_only: boolean().default(false),
+      }),
+      output: ThreadPage,
+    },
+    async (ctx: Context, input) => {
+      refuseUnreadOnly(input.unread_only);
+      const limit = Math.min(Math.max(input.limit, 1), 100);
+      const chat = chatByGuid(await recentChats(ctx, account), input.chat_guid);
+      const cursor = readCursor(input.cursor);
+      const page = await callMessages(ctx, account, "get_history", {
+        chat_id: chat.id,
+        limit: limit + cursor.skip.size + 1,
+        start: input.from,
+        end: earlier(cursor.end, input.to),
+        attachments: true,
+      });
+      const messages = (page.messages as FullMessage[]).filter((message) => !cursor.skip.has(message.id));
+      const shown = messages.slice(0, limit);
+      const oldest = shown[shown.length - 1];
+      let next_cursor: string | undefined;
+      if (messages.length > limit && oldest) {
+        const end = plusOneMs(oldest.created_at);
+        const sameInstant = shown.filter((message) => message.created_at === oldest.created_at).map((message) => message.id);
+        const carried = end === cursor.end ? [...cursor.skip] : [];
+        next_cursor = `${end}|${[...new Set([...carried, ...sameInstant])].join(",")}`;
+      }
+      return { ...threadPage(new Map([[chat.id, chat]]), shown, chat), ...(next_cursor ? { next_cursor } : {}) };
+    },
+  );
+
+const searchMessages = (account: ServerAccount) =>
+  query(
+    {
+      description:
+        'Find messages whose text contains a phrase, newest first, case-insensitive. Pass text to get pages shaped like read_messages (chats, messages, senders, next_cursor), optionally narrowed by chat_guids, participants (phone numbers or emails), from and to; it searches the newest 500 matches. Or pass query (with match: "exact" for whole-message matches) to get { messages } rows with numeric chat_id, as get_history returns.',
+      input: object({
+        text: string({ minLength: 1 }).optional(),
+        query: string({ minLength: 1 }).optional(),
+        match: string().default("contains"),
+        chat_guids: array(string({ minLength: 1 })).optional(),
+        participants: array(string({ minLength: 1 })).optional(),
+        exact_participants: boolean().default(false),
+        from: string().optional(),
+        to: string().optional(),
+        cursor: string().optional(),
+        limit: number().optional(),
+      }),
+      output: json(),
+    },
+    async (ctx: Context, input) => {
+      if ((input.text === undefined) === (input.query === undefined)) throw new Error("Pass text or query, not both.");
+      if (input.query !== undefined) return callMessages(ctx, account, "search_messages", { query: input.query, match: input.match, limit: input.limit ?? 20 }) as Promise<never>;
+      const limit = Math.min(Math.max(input.limit ?? 50, 1), 100);
+      const offset = input.cursor === undefined ? 0 : Number(input.cursor);
+      if (!Number.isInteger(offset) || offset < 0) throw new Error("cursor must be a next_cursor from the previous call.");
+      const narrowed = input.chat_guids !== undefined || input.participants !== undefined || input.from !== undefined || input.to !== undefined;
+      const found = await callMessages(ctx, account, "search_messages", { query: input.text, limit: narrowed ? maxSearchScan : Math.min(offset + limit + 1, maxSearchScan) });
+      const known = await recentChats(ctx, account);
+      const chatIds = input.chat_guids ? new Set(input.chat_guids.map((guid) => chatByGuid(known, guid).id)) : undefined;
+      const wanted = input.participants ? requireHandleKeys(input.participants) : [];
+      const from = input.from === undefined ? undefined : Date.parse(input.from);
+      const to = input.to === undefined ? undefined : Date.parse(input.to);
+      const messages = found.messages as FullMessage[];
+      const chatsById = await chatsFor(ctx, account, messages.flatMap((message) => (typeof message.chat_id === "number" ? [message.chat_id] : [])), known);
+      const matching = messages.filter((message) => {
+        const chat = typeof message.chat_id === "number" ? chatsById.get(message.chat_id) : undefined;
+        const at = Date.parse(message.created_at);
+        return (
+          (!chatIds || (chat !== undefined && chatIds.has(chat.id))) &&
+          (wanted.length === 0 || (chat !== undefined && hasParticipants(chat, wanted, input.exact_participants))) &&
+          (from === undefined || at >= from) &&
+          (to === undefined || at < to)
+        );
+      });
+      const shown = matching.slice(offset, offset + limit);
+      return { ...threadPage(chatsById, shown), ...(matching.length > offset + limit ? { next_cursor: String(offset + limit) } : {}) } as never;
+    },
+  );
+
 const messageQueries = (account: ServerAccount) =>
   router({
     list_chats: query(
@@ -121,14 +407,9 @@ const messageQueries = (account: ServerAccount) =>
       },
       async (ctx: Context, input) => callMessages(ctx, account, "get_history", input) as Promise<never>,
     ),
-    search_messages: query(
-      {
-        description: 'Find messages across all chats whose text contains the query, newest first. Case-insensitive. match: "exact" matches the whole message.',
-        input: object({ query: string({ minLength: 1 }), match: string().default("contains"), limit: number().default(20) }),
-        output: Messages,
-      },
-      async (ctx: Context, input) => callMessages(ctx, account, "search_messages", input) as Promise<never>,
-    ),
+    find_chats: findChats(account),
+    read_messages: readMessages(account),
+    search_messages: searchMessages(account),
     get_new_messages: query(
       {
         description:
@@ -145,11 +426,23 @@ const messageMutations = (account: ServerAccount) =>
     send_message: mutation(
       {
         description:
-          "Send an iMessage from this Mac's Messages account. Never falls back to SMS. Only send to a recipient the user named or a standing instruction covers. Pass `to` (phone number in E.164 or Apple ID email) for one person, or `chat_id` from list_chats for an existing chat such as a group. dry_run: true resolves the target without sending.",
-        input: object({ to: string().optional(), text: string({ minLength: 1 }), chat_id: number().optional(), dry_run: boolean().optional() }),
+          "Send an iMessage from this Mac's Messages account, text only. Never falls back to SMS. Only send to a recipient the user named or a standing instruction covers. Pass exactly one target: `to` or a one-item `recipients` (phone number in E.164 or Apple ID email) for one person, `chat_guid` (from find_chats) or `chat_id` (from list_chats) for an existing chat such as a group, or several `recipients` for the existing chat with exactly those people. dry_run: true resolves the target without sending. Attachments and new group chats are not supported.",
+        input: object({
+          to: string().optional(),
+          text: string({ minLength: 1 }),
+          chat_id: number().optional(),
+          chat_guid: string({ minLength: 1 }).optional(),
+          recipients: array(string({ minLength: 1 })).optional(),
+          attachments: array(string()).optional(),
+          dry_run: boolean().optional(),
+        }),
         output: object({ sent: boolean(), service: string(), target: json(), dry_run: boolean().optional() }),
       },
-      async (ctx: WriteContext, input) => callMessages(ctx, account, "send_message", input) as Promise<never>,
+      async (ctx: WriteContext, input) => {
+        if (input.attachments !== undefined) throw new Error("imessage-mcp sends text only; attachments are not supported. Nothing was sent.");
+        const target = await resolveSendTarget(ctx, account, input);
+        return callMessages(ctx, account, "send_message", { ...target, text: input.text, dry_run: input.dry_run }) as Promise<never>;
+      },
     ),
   });
 
@@ -1037,7 +1330,7 @@ export default defineApp(
           instructions: [
             "Reads and sends through this Mac's Messages app. Read the imessage skill before your first call.",
             "queries.* and mutations.send_message take { accountId, input }; the watcher tools take plain input.",
-            "Find a chat's numeric id with queries.list_chats or queries.search_messages before reading or sending. Keep limits small: message content is private.",
+            "Find a chat with queries.find_chats (chat_guid) or queries.list_chats (numeric id) before reading or sending. Keep limits small: message content is private.",
             "mutations.send_message only ever sends iMessage. Never send unless the user asked for that message to that recipient, and never send a test message.",
             "When you need a reply, create a watcher with watches.create (requireAck defaults to true) and ack each wake with watches.ack once it is handled; watches.create explains the setup. watchConversation, unwatchConversation and listWatches are the older forms.",
           ].join("\n"),

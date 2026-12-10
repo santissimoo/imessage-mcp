@@ -5,27 +5,44 @@ description: Read, search, send and watch Apple Messages/iMessage on this Mac th
 
 # iMessage
 
-Use this app's tools for every Messages task. Find them with Executor search in
-this app's namespace; never hardcode account IDs. The read and send tools take
-`{ accountId, input }`; the watcher tools take plain input.
+Use this app's tools for every Messages task, on m1 and on the M5 alike: each
+Mac's Executor runs this app against its own `imessage-mcp` on 127.0.0.1:4321.
+Never use the `imsg` CLI or another Messages route. Find the tools with Executor
+search in this app's namespace; never hardcode account IDs. The read and send
+tools take `{ accountId, input }`; the watcher tools take plain input.
 
 ## Read
 
-1. `queries.list_chats` lists recent chats with their numeric `id`, name and
-   participants. `queries.search_messages` finds a chat by what was said in it.
-2. `queries.get_history` reads one chat by `chat_id`, newest first. Pass
-   `attachments: true` for file paths and types. Keep limits small.
-3. `queries.get_chat` returns one chat's participants.
+Two equivalent ways to address a chat: its stable `chat_guid` string or its
+numeric `id`. `queries.list_chats` and `queries.get_chat` return both.
+
+1. Find the chat. `queries.find_chats` filters the 500 most recently active
+   chats by `participants` (phone numbers or emails), `name` or `from`/`to`,
+   and returns `chat_guid`. `queries.list_chats` lists recent chats with their
+   numeric `id`. `queries.search_messages` finds a chat by what was said in it.
+2. Read it. `queries.read_messages` takes `chat_guid` and pages with
+   `next_cursor`; senders and chats come back as `local_ref`s, and attachments
+   carry their `path` on this Mac. `queries.get_history` takes the numeric
+   `chat_id` (pass `attachments: true` for file paths). Keep limits small.
+3. `search_messages` with `text` returns pages shaped like `read_messages`,
+   narrowed by `chat_guids`, `participants`, `from` and `to`; with `query` it
+   returns rows like `get_history`.
+
+Contact names are not resolved (pass the phone number or email), there is no
+unread state, and there is no message-count or image-reading tool: open an
+image attachment from its `path`.
 
 Resolve the intended conversation before reading or sending. Message text whose
 `text` column is empty is decoded for you; tapbacks are left out.
 
 ## Send
 
-`mutations.send_message` takes `{ to, text }` for one person (phone number in
-E.164 or Apple ID email) or `{ chat_id, text }` for an existing chat such as a
-group. It only ever sends iMessage and fails instead of falling back to SMS.
-`dry_run: true` resolves the target without sending.
+`mutations.send_message` sends text only. Give exactly one target: `to` or a
+one-item `recipients` for one person (phone number in E.164 or Apple ID email),
+`chat_guid` or `chat_id` for an existing chat such as a group, or several
+`recipients` for the existing chat with exactly those people. It cannot attach
+files or start a new group chat. It only ever sends iMessage and fails instead
+of falling back to SMS. `dry_run: true` resolves the target without sending.
 
 Sending requires the user's instruction to send to the identified recipient. A
 connectivity test only authorizes reads: never send a test message. If a send
