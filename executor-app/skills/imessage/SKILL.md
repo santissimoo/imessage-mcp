@@ -113,3 +113,30 @@ It reports "refused this account's token" when the Executor account's API key
 does not match imessage-mcp's token: the user reconnects the account in
 Executor. Never read or print the token file yourself.
 An empty search is not a failure.
+
+## Rebuilding imessage-mcp or whatsapp-mcp on m1
+
+macOS ties Full Disk Access to the binary's signing identity. On m1,
+`~/.cargo/bin/imessage-mcp` and `~/.local/bin/whatsapp-watch-mcp` are ad-hoc
+signed, so any rebuild drops the grant, and granting it again needs Santi's
+password. Rebuild only when a change needs it, and sign on that rebuild:
+
+1. m1 has no signing identity yet (`security find-identity -v -p codesigning`
+   lists 0) and no Xcode. Create a certificate signing request with
+   `openssl`, add an Apple Development certificate for team `T6SWMPWQ4L` at
+   developer.apple.com under Santi's Apple ID, and import it with its key into
+   the login keychain with `-T /usr/bin/codesign`. This is the identity the
+   M5 builds and `~/.local/bin/whatsapp-mcp` already use. Never copy the M5's
+   private key.
+2. Build and install, then sign at the installed path before the LaunchAgent
+   restarts: `codesign --force --options runtime --identifier
+   io.github.santissimoo.imessage-mcp --sign "Apple Development" <binary>`
+   (whatsapp: `io.github.santissimoo.whatsapp-mcp`). Keep these identifiers:
+   the designated requirement is the identifier plus the certificate's
+   common name, so later rebuilds and certificate renewals keep the grant.
+3. `codesign -d -r- <binary>` must show that identifier and `anchor apple
+   generic`. Restart the LaunchAgent and do one read.
+
+The first signed build changes the identity once, so it needs one more Full
+Disk Access grant: cua clicks it, and Santi types the password into the T3
+secure prompt. After that, signed rebuilds keep the grant.
