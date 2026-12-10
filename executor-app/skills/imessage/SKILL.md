@@ -106,7 +106,13 @@ forms without acknowledgment; use them only for a watcher that already exists.
 
 A read that fails with "macOS denied access" means the imessage-mcp binary lacks
 Full Disk Access; the error names the path to add. A send that fails with
-AppleScript error -1743 means it lacks Automation permission for Messages. Report
+AppleScript error -1743 means it lacks Automation permission for Messages. A send
+that hangs and fails with "osascript timed out after 60 seconds" means macOS is
+showing the "imessage-mcp wants access to control Messages" dialog and nobody
+answered it within its 120 seconds. Nothing was sent. Only Santi can grant it,
+by clicking Allow on that dialog while a send waits: cua refuses consent
+dialogs, and the System Settings Automation switch can't grant a binary without
+a bundle ID. Report
 either to the user as is: never change OS permissions, mark a conversation read,
 react, edit or delete. `watchHealth` checks that imessage-mcp answers and can read the database.
 It reports "refused this account's token" when the Executor account's API key
@@ -139,4 +145,6 @@ password. Rebuild only when a change needs it, and sign on that rebuild:
 
 The first signed build changes the identity once, so it needs one more Full
 Disk Access grant: cua clicks it, and Santi types the password into the T3
-secure prompt. After that, signed rebuilds keep the grant.
+secure prompt. It also resets Automation for Messages: with Santi at m1, send
+one message to his own number (+14847257460) and he clicks Allow on the dialog
+within 60 seconds. After that, signed rebuilds keep both grants.
