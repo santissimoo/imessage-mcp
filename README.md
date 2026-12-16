@@ -7,11 +7,43 @@ An MCP server for Apple Messages in one Rust binary. It reads
 
 ## Install
 
-1. Download the binary or build it: `cargo install --git https://github.com/santissimoo/imessage-mcp`
+1. Download the binary or build it: `cargo install --path . --locked`
 2. Run `imessage-mcp install`. It serves MCP at `http://127.0.0.1:4321/mcp` at login and prints the bearer token file.
 3. Add the binary under System Settings > Privacy & Security > Full Disk Access, then run `imessage-mcp install` again.
 
 For a stdio client, use `{ "command": "imessage-mcp" }` instead. `imessage-mcp uninstall` removes it.
+
+## Use with Executor and T3
+
+Run [Executor](https://executor.sh) on the same Mac as Messages. Register
+Executor once in your harness with `executor mcp`. From this checkout, check
+that `executor apps framework` matches the exact `apps` dependency in
+`executor-app/package.json`. For a new app, run the first command once and
+use the ID it returns in the second.
+
+```sh
+executor apps create --name "Apple Messages" --files executor-app
+executor apps deploy --app <app-id> --files executor-app
+```
+
+Connect the account through the Executor dashboard with the local reader's
+token. Keep the token out of chat and shell arguments. Enable the per-user
+`pollWatches` schedule and verify `watchHealth` before creating a watch.
+
+1. Find the numeric chat ID with `queries.list_chats`.
+2. Bind a T3 webhook task to your thread. Set the replay key to
+   `{{body.deliveryKey}}`. In the task prompt include `{{body.chatId}}`,
+   `{{body.afterRowId}}`, `{{body.latestRowId}}`, `{{body.watchId}}` and
+   `{{body.eventKey}}`. Fetch only incoming messages in that row range.
+3. Call `watches.create` with `t3Thread`, `chatId`, the private `webhookUrl`,
+   `requireAck: true` and a stable `idempotencyKey`. Save the watch ID.
+4. Choose [automatic completion](t3-acks/README.md) for ordinary updates, or
+   call `watches.ack` with `{ id: watchId, keys: [eventKey] }` after handling
+   each batch. A required reply needs its own confirmation. A run can
+   complete without sending anything.
+
+Existing numeric cursors, `watcherId` and `key` remain supported. See the
+[agent guide](executor-app/skills/imessage/SKILL.md) for filters and retries.
 
 ## Tools
 

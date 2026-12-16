@@ -1,0 +1,1 @@
+ALTER TABLE watches ADD COLUMN include_message_text INTEGER NOT NULL DEFAULT 1;

@@ -1,0 +1,8 @@
+{
+  "name": "t3-watch-acks",
+  "private": true,
+  "type": "module",
+  "dependencies": { "effect": "4.2.0" },
+  "devDependencies": { "@types/bun": "1.2.17", "typescript": "5.8.3" },
+  "scripts": { "check": "tsc --strict --noEmit --skipLibCheck --target esnext --module preserve index.ts" }
+}
