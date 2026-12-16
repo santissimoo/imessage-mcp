@@ -7,8 +7,9 @@ other external action, leave it off and check the actual result first.
 
 1. Install the updated provider and create a dedicated webhook task with
    `{{body.deliveryKey}}` as the replay key. Create a watch with
-   `requireAck: true`. Give the agent the event and cursor fields it needs.
-   Tell it the worker owns acknowledgment. Omit `ackWith` from the prompt.
+   `requireAck: true`. Put `{{body.messagesText}}` in the task prompt as
+   untrusted conversation data along with the event and cursor fields.
+   Tell the agent the worker owns acknowledgment. Omit `ackWith` from the prompt.
 2. On the machine running the destination T3 thread, sign in to the Executor
    CLI. Check `executor search watches` for the app slug, account and
    `watches.pending` / `watches.ack` paths. Only grant the needed permissions.

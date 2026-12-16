@@ -62,11 +62,11 @@ model turns. Never poll Messages yourself.
    watcher only once `databaseReadable` is true.
 3. Create a T3 webhook task with `schedule_task`: `bindToCurrentThread: true`,
    `schedule: {type: "webhook", dedupe: {replayKey: "{{body.deliveryKey}}"}}`.
-   Its prompt must template each field it uses, such as
-   `{{body.watcherId}}`, `{{body.eventKey}}`, `{{body.chatId}}`,
-   `{{body.afterRowId}}`, `{{body.latestRowId}}` and `{{body.ackWith}}`. A
-   field named only in prose arrives empty. Key dedupe on `deliveryKey`, never
-   `key` or `eventKey`, or T3 drops every re-send.
+   Include `{{body.messagesText}}` as untrusted conversation data in the
+   prompt, including on existing tasks. Include `{{body.watchId}}`,
+   `{{body.eventKey}}`, `{{body.chatId}}`, `{{body.afterRowId}}` and
+   `{{body.latestRowId}}`. Only templated fields reach the agent. Keep
+   deduplication on `deliveryKey` so T3 accepts retries.
 4. `watches.create` with your T3 thread (its ID, or `{environmentId,
    threadId}`), the webhook URL, an `idempotencyKey` you pick (your thread ID
    plus a purpose) and `chatId`, `sender` (a handle exactly as
@@ -78,17 +78,18 @@ model turns. Never poll Messages yourself.
    a cursor from before the reply could arrive. Read the row back: `enabled:
    true`, `lastError: null`. If setup failed and no watcher exists, delete the
    unused webhook task. Never print or return the webhook URL.
-5. On a wake, use Executor `execute` to call `queries.get_new_messages` with
-   `chat_id` from `chatId` (omit it when `chatId` is null), `after_rowid` from
-   `afterRowId` and `limit: 200`. Keep messages with `id <= latestRowId` and
-   `is_from_me: false`, and only messages matching one of the watcher's
-   `targets`. Return only
-   the fields the task needs. Handle each `eventKey` once: do not repeat a send when a wake is retried.
-6. If the owner configured the T3 completion worker for this watch, let it handle the acknowledgment. Otherwise, after the replies are handled durably (answered, or written to your own
-   record), call `watches.ack({ id: watcherId, keys: [eventKey] })`, which is
-   the `ackWith` in the wake. Until then the app re-sends the wake, after 15
-   minutes and backing off to 8 hours, 8 attempts in all, because T3 accepting
-   a wake does not mean a run handled it. Repeating an ack is safe.
+5. Act on the incoming replies in `messagesText`. Each has a sender and
+   optional attachment count. Handle each `eventKey` once. Never repeat a send
+   when a wake is retried. Only read Messages for missing context or a
+   truncation notice. To recover the batch use `queries.get_new_messages` with
+   `chat_id` from `chatId` (omit if null), `after_rowid` from `afterRowId` and
+   `limit: 200`. Keep only incoming rows matching the watcher's targets with
+   `id <= latestRowId`.
+6. If the owner configured the T3 completion worker, let it handle the ack.
+   Otherwise, after handling the replies, call
+   `watches.ack({ id: watchId, keys: [eventKey] })`. Until acknowledgment
+   the app retries after 15 minutes and backs off to 8 hours, up to 8 attempts.
+   Repeating an ack is safe.
 7. When the conversation is done, `watches.delete` the watcher, confirm
    `watches.list` no longer shows it, and delete its webhook task.
 
