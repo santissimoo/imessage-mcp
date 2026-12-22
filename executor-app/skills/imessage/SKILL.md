@@ -37,9 +37,8 @@ message is not sent twice.
 When your message expects an answer, watch for it in the same turn: create a T3
 webhook task bound to your thread (`schedule_task`, type webhook, dedupe
 replayKey `{{body.key}}`), then call `watchConversation` with the chat's id, your
-T3 thread id and the webhook URL. Every minute, messages other people sent after
-the watch started are posted to the webhook in one batch. `listWatches` shows
-watches and their last poll; `unwatchConversation` ends one. Unwatch and delete
+T3 thread id and the webhook URL. The native event listener posts incoming messages to the webhook when the database changes. Enable it with the --executor option before creating a watch. `listWatches` shows
+watches and their last check; `unwatchConversation` ends one. Unwatch and delete
 the webhook task once the reply is handled. Never return or print the webhook
 URL. Subagents never watch.
 

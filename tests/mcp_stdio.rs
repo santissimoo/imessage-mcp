@@ -273,6 +273,33 @@ fn missing_database_is_reported_as_a_tool_error() {
 #[test]
 fn unknown_methods_and_tools_are_rejected() {
     let mut server = Server::with_fixture("unknown");
-    assert_eq!(server.request("resources/list", json!({}))["error"]["code"], -32601);
+    assert_eq!(server.request("unknown/method", json!({}))["error"]["code"], -32601);
     assert!(server.call_error("delete_everything", json!({})).contains("Unknown tool"));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn cursor_subscription_notifies_on_wal_commit_without_message_content() {
+    let mut server = Server::with_fixture("subscription");
+    let database = Connection::open(server._workspace.0.join("chat.db")).unwrap();
+    database.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;").unwrap();
+    let uri = "imessage://messages/cursor";
+    let params = json!({"uri":uri});
+    assert_eq!(server.request("initialize",json!({}))["result"]["capabilities"]["resources"]["subscribe"], true);
+    assert_eq!(server.request("resources/list",json!({}))["result"]["resources"][0]["uri"], uri);
+    assert_eq!(server.request("resources/read",params.clone())["result"]["contents"][0]["text"], "{\"next_rowid\":6}");
+    assert_eq!(server.request("resources/subscribe",params.clone())["result"], json!({}));
+    database.execute_batch("BEGIN; INSERT INTO message(ROWID,text) VALUES (7,'private fixture'); COMMIT;").unwrap();
+    let (tx,rx) = std::sync::mpsc::channel();
+    let line = std::thread::spawn(move || {
+        let mut frame = String::new();
+        server.stdout.read_line(&mut frame).unwrap();
+        tx.send((server,frame)).unwrap();
+    });
+    let (mut server,frame) = rx.recv_timeout(std::time::Duration::from_secs(8)).expect("missing MCP update");
+    line.join().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&frame).unwrap(),
+               json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":params}));
+    assert_eq!(server.request("resources/unsubscribe",params.clone())["result"],json!({}));
+    assert_eq!(server.request("resources/read",params)["result"]["contents"][0]["text"], "{\"next_rowid\":7}");
 }

@@ -12,13 +12,13 @@ const LABEL: &str = "io.github.santissimoo.imessage-mcp";
 const LAUNCHCTL: &str = "/bin/launchctl";
 const TOKEN_BYTES: usize = 32;
 
-pub fn install(port: u16) -> Result<(), String> {
+pub fn install(port: u16, executor: Option<crate::changes::Executor>) -> Result<(), String> {
     let binary = std::env::current_exe().map_err(|error| format!("Cannot find this binary's own path: {error}"))?;
     let token = token_path();
     create_token_if_missing(&token)?;
     let log = home()?.join("Library/Logs/imessage-mcp.log");
     let plist = plist_path()?;
-    write_file(&plist, &plist_contents(&binary, port, &log))?;
+    write_file(&plist, &plist_contents(&binary, port, &log, executor.as_ref()))?;
 
     let domain = launchd_domain()?;
     // Fails when the agent is not loaded yet, which is the first install.
@@ -58,7 +58,11 @@ pub fn uninstall() -> Result<(), String> {
     Ok(())
 }
 
-fn plist_contents(binary: &Path, port: u16, log: &Path) -> String {
+fn plist_contents(binary: &Path, port: u16, log: &Path, executor: Option<&crate::changes::Executor>) -> String {
+    let extra = executor.map(|e| format!(
+        "<string>--executor</string><string>{}</string><string>{}</string>",
+        xml_escaped(&e.binary), xml_escaped(&e.app)
+    )).unwrap_or_default();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -66,7 +70,7 @@ fn plist_contents(binary: &Path, port: u16, log: &Path) -> String {
 <dict>
   <key>Label</key><string>{LABEL}</string>
   <key>ProgramArguments</key>
-  <array><string>{}</string><string>serve</string><string>--port</string><string>{port}</string></array>
+  <array><string>{}</string><string>serve</string><string>--port</string><string>{port}</string>{extra}</array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardErrorPath</key><string>{}</string>
@@ -126,7 +130,7 @@ mod tests {
 
     #[test]
     fn plist_runs_the_binary_itself_in_serve_mode() {
-        let plist = plist_contents(Path::new("/Users/sam/R&D/imessage-mcp"), 4321, Path::new("/Users/sam/Library/Logs/imessage-mcp.log"));
+        let plist = plist_contents(Path::new("/Users/sam/R&D/imessage-mcp"), 4321, Path::new("/Users/sam/Library/Logs/imessage-mcp.log"), None);
         assert!(plist.contains("<array><string>/Users/sam/R&amp;D/imessage-mcp</string><string>serve</string><string>--port</string><string>4321</string></array>"));
         assert!(plist.contains("<key>Label</key><string>io.github.santissimoo.imessage-mcp</string>"));
         assert!(plist.contains("<key>KeepAlive</key><true/>"));

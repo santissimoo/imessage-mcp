@@ -25,10 +25,11 @@ pub fn token_path() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/imessage-mcp/token")
 }
 
-pub fn serve(port: u16) -> Result<(), String> {
+pub fn serve(port: u16, executor: Option<crate::changes::Executor>) -> Result<(), String> {
     let token = Arc::new(read_token(&token_path())?);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|error| format!("Cannot listen on 127.0.0.1:{port}: {error}"))?;
     let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let _watcher = executor.map(crate::changes::Executor::start).transpose()?;
     eprintln!("imessage-mcp listening on http://{address}{ENDPOINT_PATH}");
     for stream in listener.incoming().flatten() {
         let token = Arc::clone(&token);

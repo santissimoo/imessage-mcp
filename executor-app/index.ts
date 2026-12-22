@@ -1,4 +1,4 @@
-import { accountRouter, array, boolean, defineApp, json, mutation, number, object, query, router, string, userInterval, type MutationContext, type QueryContext } from "apps";
+import { accountRouter, array, boolean, defineApp, json, mutation, number, object, query, router, string, type MutationContext, type QueryContext } from "apps";
 import { darkIconDataUri, iconDataUri } from "./icon.js";
 import { provider, serverUrl } from "./provider.js";
 
@@ -132,7 +132,7 @@ const messageQueries = (account: ServerAccount) =>
     get_new_messages: query(
       {
         description:
-          "Messages newer than a cursor, oldest first. Call without after_rowid for the current cursor, then pass the returned next_rowid. Optionally one chat only. watchConversation does this for you every minute.",
+          "Messages newer than a cursor, oldest first. Call without after_rowid for the current cursor, then pass the returned next_rowid. Optionally one chat only. watchConversation handles this on database changes.",
         input: object({ after_rowid: number().optional(), chat_id: number().optional(), limit: number().default(100) }),
         output: object({ messages: array(Message), next_rowid: number() }),
       },
@@ -160,7 +160,7 @@ type Watch = {
   last_seen_rowid: number;
   expires_at: number;
   wakes: number;
-  last_polled_at: number | null;
+  last_checked_at: number | null;
   last_ok_at: number | null;
   last_error: string | null;
   error_count: number;
@@ -170,7 +170,7 @@ type WakePayload = { chatId: number; latestRowId: number; messagesText: string; 
 const maxActiveWatches = 30;
 const maxWakesPerWatch = 20;
 const maxWatchHours = 168;
-const maxMessagesPerPoll = 200;
+const pageSize = 200;
 const maxStoredErrorLength = 600;
 const t3WebhookHost = "relay.t3.codes";
 const webhookGoneStatuses = [404, 409, 410];
@@ -196,7 +196,7 @@ const WatchSummary = object({
   lastSeenRowId: number(),
   expiresAt: string(),
   wakes: number(),
-  lastPolledAt: json(),
+  lastCheckedAt: json(),
   lastOkAt: json(),
   lastError: json(),
   errorCount: number(),
@@ -209,7 +209,7 @@ const toWatchSummary = (watch: Watch) => ({
   lastSeenRowId: watch.last_seen_rowid,
   expiresAt: new Date(watch.expires_at).toISOString(),
   wakes: watch.wakes,
-  lastPolledAt: isoOrNull(watch.last_polled_at),
+  lastCheckedAt: isoOrNull(watch.last_checked_at),
   lastOkAt: isoOrNull(watch.last_ok_at),
   lastError: watch.last_error,
   errorCount: watch.error_count,
@@ -225,7 +225,7 @@ async function currentCursorOfChat(ctx: WriteContext, chatId: number) {
 const watchConversation = mutation(
   {
     description:
-      "Wake a T3 thread when someone else sends a message in a Messages chat. chatId is a chat id from list_chats. webhookUrl is the URL of a T3 webhook task (schedule_task, type webhook) bound to that T3 thread; it is a secret, stored only here and never returned. Every minute, messages newer than sinceRowId (default: the newest message now) are sent to it in one batch, skipping messages sent from this Mac's own account and tapbacks. Calling again renews the watch. It ends after `hours`, 20 deliveries, or when the webhook task is deleted.",
+      "Wake a T3 thread when someone else sends a message in a Messages chat. chatId is a chat id from list_chats. webhookUrl is the URL of a T3 webhook task (schedule_task, type webhook) bound to that T3 thread; it is a secret, stored only here and never returned. When Messages commits changes, messages newer than sinceRowId (default: the newest message now) are sent to it in one batch, skipping messages sent from this Mac's own account and tapbacks. Calling again renews the watch. It ends after `hours`, 20 deliveries, or when the webhook task is deleted.",
     input: object({
       chatId: number(),
       t3Thread: string({ minLength: 1 }),
@@ -274,7 +274,7 @@ const unwatchConversation = mutation(
 const listWatches = query(
   {
     description:
-      "List active Messages watches, optionally only one T3 thread's, each with lastPolledAt, lastOkAt (the last poll that succeeded), lastError and errorCount (failed polls in a row). Never returns webhook URLs.",
+      "List active Messages watches, optionally only one T3 thread's, each with lastCheckedAt, lastOkAt (the last check that succeeded), lastError and errorCount (failed checks in a row). Never returns webhook URLs.",
     input: object({ t3Thread: string().optional() }),
     output: array(WatchSummary),
   },
@@ -295,7 +295,7 @@ async function postWake(ctx: ServerContext, webhookUrl: string, payload: WakePay
     });
     return { ok: response.ok, status: response.status, gone: webhookGoneStatuses.includes(response.status) };
   } catch {
-    throw new Error("T3 webhook request failed; will retry next poll.");
+    throw new Error("T3 webhook request failed; will retry the next database change.");
   }
 }
 
@@ -304,42 +304,49 @@ const describeMessage = (message: MessageRow) => {
   return `${message.sender || "unknown"}: ${message.text}${attachments}`;
 };
 
-async function pollWatch(ctx: WriteContext, account: ServerAccount, watch: Watch): Promise<"idle" | "delivered" | "ended"> {
+async function drainWatch(ctx: WriteContext, account: ServerAccount, watch: Watch) {
   const key = [watch.chat_id, watch.t3_thread] as const;
-  const page = await callMessages(ctx, account, "get_new_messages", { after_rowid: watch.last_seen_rowid, chat_id: watch.chat_id, limit: maxMessagesPerPoll });
-  const newer = page.messages as MessageRow[];
-  if (newer.length === 0) return "idle";
-  const newestSeenRowId = page.next_rowid as number;
-  const received = newer.filter((message) => !message.is_from_me);
-  if (received.length === 0) {
-    ctx.sql.exec(`UPDATE watches SET last_seen_rowid = ? WHERE ${watchKey}`, newestSeenRowId, ...key);
-    return "idle";
+  let cursor = watch.last_seen_rowid;
+  let deliveries = 0;
+  while (Date.now() < watch.expires_at) {
+    const page = await callMessages(ctx, account, "get_new_messages", { after_rowid: cursor, chat_id: watch.chat_id, limit: pageSize });
+    const newer = page.messages as MessageRow[];
+    if (!newer.length) break;
+    const next = page.next_rowid as number;
+    if (!(next > cursor)) throw new Error("Messages cursor did not advance.");
+    const received = newer.filter((message) => !message.is_from_me);
+    if (received.length) {
+      const latestRowId = received[received.length - 1].id;
+      const response = await postWake(ctx, watch.webhook_url, {
+        chatId: watch.chat_id,
+        latestRowId,
+        messagesText: received.map(describeMessage).join("\n"),
+        source: "conversation",
+        key: `${watch.chat_id}:${latestRowId}`,
+      });
+      if (response.ok) deliveries++;
+      if (response.gone || watch.wakes + deliveries >= maxWakesPerWatch) {
+        ctx.sql.exec(`DELETE FROM watches WHERE ${watchKey}`, ...key);
+        return { deliveries, ended: true };
+      }
+      if (!response.ok) throw new Error(`T3 webhook answered ${response.status}; will retry on the next database change.`);
+    }
+    // Only checkpoint acknowledged or self-only pages. One event may cover many pages.
+    ctx.sql.exec(`UPDATE watches SET last_seen_rowid = ?, wakes = wakes + ? WHERE ${watchKey}`, next, received.length ? 1 : 0, ...key);
+    cursor = next;
+    if (newer.length < pageSize) break;
   }
-  const latestRowId = received[received.length - 1].id;
-  const response = await postWake(ctx, watch.webhook_url, {
-    chatId: watch.chat_id,
-    latestRowId,
-    messagesText: received.map(describeMessage).join("\n"),
-    source: "conversation",
-    key: `${watch.chat_id}:${latestRowId}`,
-  });
-  if (response.gone || (response.ok && watch.wakes + 1 >= maxWakesPerWatch)) {
-    ctx.sql.exec(`DELETE FROM watches WHERE ${watchKey}`, ...key);
-    return response.ok ? "delivered" : "ended";
-  }
-  if (!response.ok) throw new Error(`T3 webhook answered ${response.status}; will retry next poll.`);
-  ctx.sql.exec(`UPDATE watches SET last_seen_rowid = ?, wakes = wakes + 1 WHERE ${watchKey}`, newestSeenRowId, ...key);
-  return "delivered";
+  return { deliveries, ended: false };
 }
 
 function storedError(error: unknown, webhookUrl: string) {
-  const message = error instanceof Error ? error.message : "Poll failed.";
-  return message.includes(webhookUrl) || message.includes(t3WebhookHost) ? "Poll failed." : message.slice(0, maxStoredErrorLength);
+  const message = error instanceof Error ? error.message : "Delivery failed.";
+  return message.includes(webhookUrl) || message.includes(t3WebhookHost) ? "Delivery failed." : message.slice(0, maxStoredErrorLength);
 }
 
-const pollWatches = mutation(
+const onMessagesChanged = mutation(
   {
-    description: "Check every Messages watch once and wake T3 threads whose chats have new messages. Runs every minute on the pollWatches schedule.",
+    description: "Check every Messages watch once and wake T3 threads whose chats have new messages. Called by the local Messages event listener at startup and on database or WAL changes.",
     input: object({}),
     output: object({ checked: number(), delivered: number(), ended: number(), errors: array(object({ chatId: number(), error: string() })) }),
   },
@@ -351,13 +358,13 @@ const pollWatches = mutation(
     for (const watch of watches) {
       const key = [watch.chat_id, watch.t3_thread] as const;
       try {
-        const outcome = await pollWatch(ctx, firstAccount(ctx), watch);
-        if (outcome === "delivered") summary.delivered++;
-        if (outcome === "ended") summary.ended++;
-        ctx.sql.exec(`UPDATE watches SET last_polled_at = ?, last_ok_at = ?, last_error = NULL, error_count = 0 WHERE ${watchKey}`, Date.now(), Date.now(), ...key);
+        const outcome = await drainWatch(ctx, firstAccount(ctx), watch);
+        summary.delivered += outcome.deliveries;
+        if (outcome.ended) summary.ended++;
+        ctx.sql.exec(`UPDATE watches SET last_checked_at = ?, last_ok_at = ?, last_error = NULL, error_count = 0 WHERE ${watchKey}`, Date.now(), Date.now(), ...key);
       } catch (error) {
         const message = storedError(error, watch.webhook_url);
-        ctx.sql.exec(`UPDATE watches SET last_polled_at = ?, last_error = ?, error_count = error_count + 1 WHERE ${watchKey}`, Date.now(), message, ...key);
+        ctx.sql.exec(`UPDATE watches SET last_checked_at = ?, last_error = ?, error_count = error_count + 1 WHERE ${watchKey}`, Date.now(), message, ...key);
         summary.errors.push({ chatId: watch.chat_id, error: message });
       }
     }
@@ -368,7 +375,7 @@ const pollWatches = mutation(
 const watchHealth = query(
   {
     description:
-      "Whether Messages watches can poll: the account is linked, imessage-mcp can read the Messages database (databaseError carries the macOS permission message when it cannot), and how many watches are active or failing. Never returns webhook URLs.",
+      "Whether Messages watches can read the database: the account is linked, imessage-mcp can read the Messages database (databaseError carries the macOS permission message when it cannot), and how many watches are active or failing. Never returns webhook URLs.",
     input: object({}),
     output: object({ accountLinked: boolean(), databaseReadable: boolean(), databaseError: json(), activeWatches: number(), failingWatches: number() }),
   },
@@ -398,7 +405,6 @@ export default defineApp(
   async (ctx) => {
     const accounts = ctx.user?.accounts.service ?? [];
     return {
-      schedules: { pollWatches: userInterval({ minutes: 1 }, pollWatches, {}) },
       tools: router(
         {
           queries: await accountRouter(accounts, messageQueries, { signal: ctx.signal }),
@@ -407,7 +413,7 @@ export default defineApp(
           unwatchConversation,
           listWatches,
           watchHealth,
-          pollWatches,
+          onMessagesChanged,
         },
         {
           title: "Apple Messages",

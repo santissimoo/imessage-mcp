@@ -1,4 +1,5 @@
 mod apple_time;
+mod changes;
 mod http;
 mod launch_agent;
 mod process_ancestry;
@@ -20,14 +21,14 @@ pub const PARSE_ERROR: i64 = -32700;
 const ICON_SVG: &str = include_str!("../assets/icon.svg");
 const DARK_ICON_SVG: &str = include_str!("../assets/icon-dark.svg");
 const INSTRUCTIONS: &str = "Read and send Apple Messages on this Mac. Find a chat with list_chats or search_messages, read it with get_history, \
-and send with send_message (iMessage only, never SMS). get_new_messages polls for arrivals by cursor. \
+and send with send_message (iMessage only, never SMS). get_new_messages reads a cursor page. Stdio clients may subscribe to imessage://messages/cursor. \
 Reading needs Full Disk Access and sending needs Automation permission for Messages: for this binary when `imessage-mcp install` runs it, \
 otherwise for the app that launched it.";
 const USAGE: &str = "Usage:
   imessage-mcp                      Speak MCP over stdio
-  imessage-mcp install [--port N]   Run the HTTP server at login (a per-user LaunchAgent) and start it now
+  imessage-mcp install [--port N] [--executor /absolute/path APP_SLUG]   Run the HTTP server at login (a per-user LaunchAgent) and start it now
   imessage-mcp uninstall            Stop the HTTP server and remove its LaunchAgent and token
-  imessage-mcp serve [--port N]     Speak MCP over HTTP on 127.0.0.1 (what the LaunchAgent runs)";
+  imessage-mcp serve [--port N] [--executor /absolute/path APP_SLUG]     Speak MCP over HTTP on 127.0.0.1 (what the LaunchAgent runs)";
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -44,8 +45,8 @@ fn main() {
             println!("{SERVER_NAME} {SERVER_VERSION}\nMCP server for Apple Messages.\n\n{USAGE}\n\n{INSTRUCTIONS}");
             Ok(())
         }
-        Some("serve") => port_option(&arguments[1..]).and_then(http::serve),
-        Some("install") => port_option(&arguments[1..]).and_then(launch_agent::install),
+        Some("serve") => server_options(&arguments[1..]).and_then(|(port, executor)| http::serve(port, executor)),
+        Some("install") => server_options(&arguments[1..]).and_then(|(port, executor)| launch_agent::install(port, executor)),
         Some("uninstall") if arguments.len() == 1 => launch_agent::uninstall(),
         Some(unknown) => Err(format!("Unknown argument {unknown}.\n\n{USAGE}")),
     };
@@ -53,6 +54,19 @@ fn main() {
         eprintln!("{message}");
         std::process::exit(2);
     }
+}
+
+fn server_options(options: &[String]) -> Result<(u16, Option<changes::Executor>), String> {
+    if let [rest @ .., flag, binary, app] = options {
+        if flag == "--executor" {
+            if !std::path::Path::new(binary).is_absolute() || !std::path::Path::new(binary).is_file()
+                || app.is_empty() || !app.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                return Err("--executor requires an absolute path to the Executor CLI and an app slug".into());
+            }
+            return Ok((port_option(rest)?, Some(changes::Executor { binary: binary.clone(), app: app.clone() })));
+        }
+    }
+    Ok((port_option(options)?, None))
 }
 
 fn port_option(options: &[String]) -> Result<u16, String> {
@@ -63,19 +77,25 @@ fn port_option(options: &[String]) -> Result<u16, String> {
     }
 }
 
-fn serve_stdio() {
+fn write_frame(frame: &Value) -> std::io::Result<()> {
     let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{frame}")?;
+    stdout.flush()
+}
+
+fn serve_stdio() {
+    let mut session = changes::Session::default();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
         let response = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => handle(&request),
+            Ok(request) => session.handle(&request),
             Err(error) => Some(failure(Value::Null, PARSE_ERROR, &format!("Invalid JSON: {error}"))),
         };
         if let Some(response) = response {
-            if writeln!(stdout, "{response}").and_then(|()| stdout.flush()).is_err() {
+            if write_frame(&response).is_err() {
                 break;
             }
         }

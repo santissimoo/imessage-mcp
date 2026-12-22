@@ -2,14 +2,18 @@
 name = "imessage-mcp"
 version = "0.1.0"
 edition = "2021"
-description = "Self-contained MCP server for Apple Messages: read chats, search, send and poll for new messages"
+description = "Self-contained MCP server for Apple Messages: read chats, search, send and subscribe to message changes"
 license = "MIT"
 repository = "https://github.com/santissimoo/imessage-mcp"
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 serde_json = "1"
+wait-timeout = "0.2.1"
 
 [profile.release]
 strip = true
 lto = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+kqueue = "1.2"

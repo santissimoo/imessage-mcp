@@ -79,7 +79,7 @@ pub fn definitions() -> Value {
         },
         {
             "name": "get_new_messages",
-            "description": "Poll for messages newer than a cursor, oldest first. Call without after_rowid to get the current cursor, then pass the returned next_rowid on each later call. Optionally limited to one chat.",
+            "description": "Read one page of messages newer than a cursor, oldest first. Call without after_rowid to get the current cursor, then pass the returned next_rowid on each later call. Optionally limited to one chat.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
