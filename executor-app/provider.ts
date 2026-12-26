@@ -11,6 +11,7 @@ export const provider = defineProvider({
   async health({ account, fetch, signal }) {
     const response = await fetch(serverUrl, {
       method: "POST",
+      redirect: "error",
       signal,
       headers: { authorization: `Bearer ${account.fields.token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),

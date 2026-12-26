@@ -28,7 +28,7 @@ export function messagesText(messages: Incoming[]) {
   return text;
 }
 
-export function ackWake(event: WakeEvent, attempt: number, text: string) {
+export function ackWake(event: WakeEvent, attempt: number, text: string | null) {
   return {
     source: "conversation",
     provider: "imessage",
@@ -43,7 +43,7 @@ export function ackWake(event: WakeEvent, attempt: number, text: string) {
     afterRowId: event.after_rowid,
     latestRowId: event.latest_rowid,
     messageCount: event.message_count,
-    messagesText: text,
+    ...(text === null ? {} : { messagesText: text }),
     ackWith: `tools["apple-messages-v2"].watches.ack({ id: "${event.watcher_id}", keys: ["${event.event_key}"] })`,
   };
 }

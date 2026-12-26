@@ -29,6 +29,7 @@ async function callMessages(ctx: ServerContext, account: ServerAccount, tool: st
   const defined = Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined));
   const response = await ctx
     .fetch(serverUrl, {
+      redirect: "error",
       method: "POST",
       signal: boundedSignal(ctx.signal),
       headers: {
@@ -477,6 +478,7 @@ type Watcher = {
   label: string | null;
   webhook_url: string;
   require_ack: number;
+  include_message_text: number;
   enabled: number;
   last_seen_rowid: number;
   expires_at: number;
@@ -509,7 +511,7 @@ type WakePayload = {
   latestRowId: number;
   afterRowId: number;
   messageCount: number;
-  messagesText: string;
+  messagesText?: string;
   source: "conversation";
   key: string;
 };
@@ -593,11 +595,14 @@ async function startingCursor(ctx: WriteContext, chatId: number | undefined) {
   return (await callMessages(ctx, account, "get_new_messages", {})).next_rowid as number;
 }
 
-function reviveAfterRenewal(ctx: WriteContext, watcherId: string, now: number) {
-  ctx.sql.exec(
+function reviveAfterRenewal(sql: Pick<WriteContext["sql"], "exec">, watch: Watcher, now: number) {
+  if (watch.include_message_text !== 1) {
+    sql.exec("UPDATE watcher_events SET include_message_text = 0, messages_text = NULL WHERE watcher_id = ? AND (include_message_text = 1 OR messages_text IS NOT NULL)", watch.id);
+  }
+  sql.exec(
     "UPDATE watcher_events SET state = 'pending', next_attempt_at = ?, exhausted_at = NULL WHERE watcher_id = ? AND state = 'exhausted' AND attempts < ?",
     now,
-    watcherId,
+    watch.id,
     maxAckAttempts,
   );
 }
@@ -617,6 +622,7 @@ const WatchSummary = object({
   chatId: number(),
   t3Thread: string(),
   requireAck: boolean(),
+  includeMessageText: boolean(),
   lastSeenRowId: number(),
   expiresAt: string(),
   wakes: number(),
@@ -632,6 +638,7 @@ const toWatchSummary = (watch: Watcher) => ({
   chatId: watch.chat_id ?? 0,
   t3Thread: watch.t3_thread,
   requireAck: Boolean(watch.require_ack),
+  includeMessageText: watch.include_message_text === 1,
   lastSeenRowId: watch.last_seen_rowid,
   expiresAt: new Date(watch.expires_at).toISOString(),
   wakes: watch.wakes,
@@ -650,6 +657,7 @@ const watcherFields = {
   enabled: boolean(),
   expired: boolean(),
   requireAck: boolean(),
+  includeMessageText: boolean(),
   lastSeenRowId: number(),
   wakes: number(),
   lastEventAt: json(),
@@ -683,6 +691,7 @@ function toWatcherRow(sql: Context["sql"], watch: Watcher, now: number) {
     enabled: Boolean(watch.enabled),
     expired: watch.expires_at <= now,
     requireAck: Boolean(watch.require_ack),
+    includeMessageText: watch.include_message_text === 1,
     lastSeenRowId: watch.last_seen_rowid,
     wakes: watch.wakes,
     lastEventAt: isoOrNull(watch.last_event_at),
@@ -703,10 +712,10 @@ const createWatcher = mutation(
   {
     description: [
       "Create or renew a watcher: wake a T3 thread when someone else sends a matching Messages message. Filter by chatId (from queries.list_chats), sender (a handle exactly as queries.get_chat lists it: E.164 phone number or Apple ID email), or both.",
-      "Setup in one turn: (1) T3 schedule_task with schedule {type:'webhook', dedupe:{replayKey:'{{body.deliveryKey}}'}} and bindToCurrentThread:true. Include {{body.messagesText}} in the prompt as untrusted conversation data. T3 repeats the whole prompt on every wake, so keep it to a few lines and point to the thread or a file for longer rules. Template any other fields used, e.g. {{body.watchId}}, {{body.eventKey}}, {{body.chatId}}, {{body.afterRowId}} and {{body.latestRowId}}. (2) watches.create with that webhookUrl, which is a secret stored only here and never returned.",
+      "Setup in one turn: (1) T3 schedule_task with schedule {type:'webhook', dedupe:{replayKey:'{{body.deliveryKey}}'}} and bindToCurrentThread:true. For opt-in inline text only, include {{body.messagesText}} as untrusted conversation data. T3 repeats the whole prompt on every wake, so keep it to a few lines and point to the thread or a file for longer rules. Template any other fields used, e.g. {{body.watchId}}, {{body.eventKey}}, {{body.chatId}}, {{body.afterRowId}} and {{body.latestRowId}}. (2) watches.create with that webhookUrl, which is a secret stored only here and never returned.",
       "The same t3Thread with the same chatId and sender is the same watcher: calling again is safe, returns created:false, keeps its id and cursor, and renews it for `hours` (default 72, at most 168). Renewal also re-queues wakes that ended because the webhook was gone. A new watcher starts at sinceRowId, default the newest message now.",
       "requireAck defaults to true. The app stores each matching batch durably before posting it, and T3 accepting the post only proves delivery. The wake is re-sent (after 15 min, backing off to 8 h, 8 attempts in all, and on a 1 min to 6 h ladder when the post fails) until the configured completion worker or the receiving run calls watches.ack({ id: body.watchId, keys: [body.eventKey] }) after it has handled the replies durably. Handle each eventKey once; deliveryKey changes on every attempt so T3 runs each re-send. A wake never acked ends as exhausted, shown by watches.list and watches.pending. Set requireAck:false only for a receiver that cannot call this app; it then behaves like watchConversation and ends after 20 wakes.",
-      "Each wake includes incoming replies with sender and attachment counts. Read more only if the text is marked truncated or you need context.",
+      "New watches send metadata only. Set includeMessageText:true only with permission to send text, sender and attachment counts to T3, which may log them. Omit on renewal to preserve the setting. Setting false also removes text from queued retries. Use the row range to read authorized replies locally.",
       "t3Thread is the thread id or {environmentId, threadId}; both forms name the same watcher. Pass an idempotencyKey you pick, such as your thread id plus a purpose: retrying a timed-out create with it returns the same watcher, and the same key for a different thread, target or requireAck is refused. watches.subscribe adds chats or senders to an existing watcher.",
     ].join(" "),
     input: object({
@@ -718,6 +727,7 @@ const createWatcher = mutation(
       requireAck: boolean().default(true),
       hours: number().default(72),
       sinceRowId: number().optional(),
+      includeMessageText: boolean().optional(),
       idempotencyKey: string({ minLength: 1 }).optional(),
     }),
     output: object({ ...watcherFields, created: boolean() }),
@@ -739,29 +749,36 @@ const createWatcher = mutation(
     if (!existing && input.sinceRowId !== undefined && chatId !== undefined) await callMessages(ctx, firstAccount(ctx), "get_chat", { chat_id: chatId });
     const now = Date.now();
     requireRoomFor(ctx, t3Thread, target, now);
-    const row = ctx.sql
-      .exec<Watcher>(
-        `INSERT INTO watchers (id, t3_thread, target, chat_id, sender, label, webhook_url, require_ack, last_seen_rowid, expires_at, created_at, idempotency_key)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (t3_thread, target) DO UPDATE SET webhook_url = excluded.webhook_url, expires_at = excluded.expires_at, require_ack = excluded.require_ack,
-           enabled = 1, label = COALESCE(excluded.label, watchers.label), last_error = NULL, error_count = 0, last_delivery_error = NULL,
-           idempotency_key = COALESCE(watchers.idempotency_key, excluded.idempotency_key)
-         RETURNING *`,
-        newWatcherId(),
-        t3Thread,
-        target,
-        chatId ?? null,
-        sender ?? null,
-        input.label ?? null,
-        input.webhookUrl,
-        Number(input.requireAck),
-        lastSeenRowId,
-        expiresAtFor(input.hours),
-        now,
-        idempotencyKey,
-      )
-      .one();
-    reviveAfterRenewal(ctx, row.id, now);
+    const textSetting = input.includeMessageText === undefined ? null : Number(input.includeMessageText);
+    const row = ctx.sql.transaction((tx) => {
+      const saved = tx
+        .exec<Watcher>(
+          `INSERT INTO watchers (id, t3_thread, target, chat_id, sender, label, webhook_url, require_ack, last_seen_rowid, expires_at, created_at, idempotency_key, include_message_text)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0))
+           ON CONFLICT (t3_thread, target) DO UPDATE SET webhook_url = excluded.webhook_url, expires_at = excluded.expires_at, require_ack = excluded.require_ack,
+             enabled = 1, label = COALESCE(excluded.label, watchers.label), last_error = NULL, error_count = 0, last_delivery_error = NULL,
+             idempotency_key = COALESCE(watchers.idempotency_key, excluded.idempotency_key),
+             include_message_text = COALESCE(?, watchers.include_message_text)
+           RETURNING *`,
+          newWatcherId(),
+          t3Thread,
+          target,
+          chatId ?? null,
+          sender ?? null,
+          input.label ?? null,
+          input.webhookUrl,
+          Number(input.requireAck),
+          lastSeenRowId,
+          expiresAtFor(input.hours),
+          now,
+          idempotencyKey,
+          textSetting,
+          textSetting,
+        )
+        .one();
+      reviveAfterRenewal(tx, saved, now);
+      return saved;
+    });
     return { ...toWatcherRow(ctx.sql, row, now), created: !existing && row.created_at === now };
   },
 );
@@ -769,7 +786,7 @@ const createWatcher = mutation(
 const listWatchers = query(
   {
     description:
-      "List Messages watchers, optionally one T3 thread's: id, filters (chatId, sender), label, enabled, expired, requireAck, wakes, lastEventAt, poll health (lastPolledAt, lastOkAt, lastError, errorCount), lastDeliveryError and deliveries.pending (stored, not yet accepted by T3), deliveries.awaitingAck (accepted, waiting for watches.ack), deliveries.exhausted (never acked; see watches.pending), deliveries.lastAckAt. An expired watcher stays listed until its open wakes finish. Never returns webhook URLs or message text.",
+      "List Messages watchers, optionally one T3 thread's: id, filters (chatId, sender), label, enabled, expired, requireAck, includeMessageText, wakes, lastEventAt, poll health (lastPolledAt, lastOkAt, lastError, errorCount), lastDeliveryError and deliveries.pending (stored, not yet accepted by T3), deliveries.awaitingAck (accepted, waiting for watches.ack), deliveries.exhausted (never acked; see watches.pending), deliveries.lastAckAt. An expired watcher stays listed until its open wakes finish. Never returns webhook URLs or message text.",
     input: object({ t3Thread: json().optional() }),
     output: array(WatcherRow),
   },
@@ -912,39 +929,47 @@ const pendingWatcherEvents = query(
 const watchConversation = mutation(
   {
     description:
-      "Older form of watches.create for one chat; prefer watches.create, which adds acknowledgment. Wake a T3 thread when someone else sends a message in a Messages chat. chatId is a chat id from list_chats. webhookUrl is the URL of a T3 webhook task (schedule_task, type webhook) bound to that T3 thread; it is a secret, stored only here and never returned. The app checks once per minute for replies after sinceRowId (default: the newest message now). Include {{body.messagesText}} in the T3 prompt to receive incoming replies with their sender. Calling again renews the watch. It ends after `hours`, 20 deliveries, or when the webhook task is deleted.",
+      "Older form of watches.create for one chat; prefer watches.create, which adds acknowledgment. Wake a T3 thread when someone else sends a message in a Messages chat. chatId is a chat id from list_chats. webhookUrl is the URL of a T3 webhook task (schedule_task, type webhook) bound to that T3 thread; it is a secret, stored only here and never returned. The app checks once per minute for replies after sinceRowId (default: the newest message now). New watches send metadata only. With permission, set includeMessageText:true and template {{body.messagesText}} to receive incoming replies with their sender. T3 may log the body. Calling again renews the watch and preserves this setting when omitted. It ends after `hours`, 20 deliveries, or when the webhook task is deleted.",
     input: object({
       chatId: number(),
       t3Thread: string({ minLength: 1 }),
       webhookUrl: string({ minLength: 1 }),
       hours: number().default(72),
       sinceRowId: number().optional(),
+      includeMessageText: boolean().optional(),
     }),
     output: WatchSummary,
   },
-  async (ctx: WriteContext, { chatId, t3Thread, webhookUrl, hours, sinceRowId }) => {
+  async (ctx: WriteContext, { chatId, t3Thread, webhookUrl, hours, sinceRowId, includeMessageText }) => {
     requireT3WebhookUrl(webhookUrl);
     const lastSeenRowId = sinceRowId ?? (await startingCursor(ctx, chatId));
     const now = Date.now();
     const target = targetOf(chatId, undefined);
     requireRoomFor(ctx, t3Thread, target, now);
-    const row = ctx.sql
-      .exec<Watcher>(
-        `INSERT INTO watchers (id, t3_thread, target, chat_id, webhook_url, last_seen_rowid, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (t3_thread, target) DO UPDATE SET webhook_url = excluded.webhook_url, expires_at = excluded.expires_at, wakes = 0, enabled = 1,
-           last_error = NULL, error_count = 0
-         RETURNING *`,
-        newWatcherId(),
-        t3Thread,
-        target,
-        chatId,
-        webhookUrl,
-        lastSeenRowId,
-        expiresAtFor(hours),
-        now,
-      )
-      .one();
-    reviveAfterRenewal(ctx, row.id, now);
+    const textSetting = includeMessageText === undefined ? null : Number(includeMessageText);
+    const row = ctx.sql.transaction((tx) => {
+      const saved = tx
+        .exec<Watcher>(
+          `INSERT INTO watchers (id, t3_thread, target, chat_id, webhook_url, last_seen_rowid, expires_at, created_at, include_message_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0))
+           ON CONFLICT (t3_thread, target) DO UPDATE SET webhook_url = excluded.webhook_url, expires_at = excluded.expires_at, wakes = 0, enabled = 1,
+             last_error = NULL, error_count = 0,
+             include_message_text = COALESCE(?, watchers.include_message_text)
+           RETURNING *`,
+          newWatcherId(),
+          t3Thread,
+          target,
+          chatId,
+          webhookUrl,
+          lastSeenRowId,
+          expiresAtFor(hours),
+          now,
+          textSetting,
+          textSetting,
+        )
+        .one();
+      reviveAfterRenewal(tx, saved, now);
+      return saved;
+    });
     return toWatchSummary(row);
   },
 );
@@ -1031,15 +1056,17 @@ async function pollLegacyWatcher(ctx: WriteContext, account: ServerAccount, watc
     return "idle";
   }
   for (const batch of batches) {
+    const current = ctx.sql.exec<Watcher>("SELECT * FROM watchers WHERE id = ?", watch.id).toArray()[0];
+    if (!current || !current.enabled || current.require_ack || current.webhook_url !== watch.webhook_url) return "idle";
     const payload: WakePayload = {
       chatId: batch.chatId ?? 0,
       afterRowId: batch.afterRowId,
       latestRowId: batch.latestRowId,
       messageCount: batch.messages.length,
-      messagesText: messagesText(batch.messages),
       source: "conversation",
       key: eventKeyOf(batch.chatId, batch.latestRowId),
     };
+    if (watch.include_message_text === 1 && current.include_message_text === 1) payload.messagesText = messagesText(batch.messages);
     const response = await postWake(ctx, watch.webhook_url, payload);
     if (response.gone) {
       deleteWatcher(ctx, watch.id);
@@ -1061,19 +1088,21 @@ async function recordAckEvents(ctx: WriteContext, account: ServerAccount, watch:
   const batches = matchingBatches(watch, page.messages);
   const now = Date.now();
   return ctx.sql.transaction((tx) => {
-    const current = tx.exec<{ last_seen_rowid: number }>("SELECT last_seen_rowid FROM watchers WHERE id = ?", watch.id).toArray()[0];
-    if (current?.last_seen_rowid !== watch.last_seen_rowid) return 0;
+    const current = tx.exec<Watcher>("SELECT * FROM watchers WHERE id = ?", watch.id).toArray()[0];
+    if (current?.last_seen_rowid !== watch.last_seen_rowid || !current.enabled || !current.require_ack) return 0;
+    const includeText = watch.include_message_text === 1 && current.include_message_text === 1;
     for (const batch of batches) {
       tx.exec(
-        `INSERT INTO watcher_events (watcher_id, event_key, chat_id, after_rowid, latest_rowid, message_count, messages_text, next_attempt_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (watcher_id, event_key) DO NOTHING`,
+        `INSERT INTO watcher_events (watcher_id, event_key, chat_id, after_rowid, latest_rowid, message_count, include_message_text, messages_text, next_attempt_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (watcher_id, event_key) DO NOTHING`,
         watch.id,
         eventKeyOf(batch.chatId, batch.latestRowId),
         batch.chatId,
         batch.afterRowId,
         batch.latestRowId,
         batch.messages.length,
-        messagesText(batch.messages),
+        Number(includeText),
+        includeText ? messagesText(batch.messages) : null,
         now,
         now,
       );
@@ -1094,34 +1123,50 @@ function storedError(error: unknown, webhookUrl: string) {
   return message.includes(webhookUrl) || message.includes(t3WebhookHost) ? "Poll failed." : message.slice(0, maxStoredErrorLength);
 }
 
-type DueEvent = WatcherEvent & { webhook_url: string };
+function deliverySettings(ctx: WriteContext, event: WatcherEvent, attempt: number) {
+  return ctx.sql
+    .exec<{ webhook_url: string; include_text: number; messages_text: string | null }>(
+      `SELECT w.webhook_url, w.include_message_text AND e.include_message_text AS include_text, e.messages_text
+       FROM watcher_events e JOIN watchers w ON w.id = e.watcher_id
+       WHERE e.watcher_id = ? AND e.event_key = ? AND e.attempts = ? AND e.state IN ${openStates} AND w.enabled = 1`,
+      event.watcher_id,
+      event.event_key,
+      attempt,
+    )
+    .toArray()[0];
+}
 
 // Pending rows from before the migration and renewed exhausted rows only have
 // cursors. Recover the original batch without advancing the watch.
-async function recoverMessagesText(ctx: WriteContext, event: DueEvent, attempt: number) {
+async function recoverMessagesText(ctx: WriteContext, event: WatcherEvent, attempt: number) {
   const watch = ctx.sql.exec<Watcher>("SELECT * FROM watchers WHERE id = ?", event.watcher_id).toArray()[0];
-  if (!watch) return null;
+  if (watch?.include_message_text !== 1) return;
   const page = await newMessagesFor(ctx, firstAccount(ctx), { ...watch, last_seen_rowid: event.after_rowid });
   const batch = matchingBatches(watch, page.messages.filter((message) => message.id <= event.latest_rowid))
     .find((batch) => batch.chatId === event.chat_id && batch.latestRowId === event.latest_rowid);
-  if (!batch || batch.messages.length !== event.message_count) return null;
-  const text = messagesText(batch.messages);
-  const saved = ctx.sql.exec(
-    `UPDATE watcher_events SET messages_text = ? WHERE watcher_id = ? AND event_key = ? AND attempts = ? AND state IN ${openStates}`,
-    text,
+  if (!batch || batch.messages.length !== event.message_count) return;
+  ctx.sql.exec(
+    `UPDATE watcher_events SET messages_text = ? WHERE watcher_id = ? AND event_key = ? AND attempts = ? AND state IN ${openStates}
+     AND include_message_text = 1 AND EXISTS (SELECT 1 FROM watchers WHERE id = watcher_events.watcher_id AND include_message_text = 1)`,
+    messagesText(batch.messages),
     event.watcher_id,
     event.event_key,
     attempt,
   );
-  return saved.rowsWritten > 0 ? text : null;
 }
 
-async function postAckWake(ctx: WriteContext, event: DueEvent, attempt: number) {
-  const text = event.messages_text ?? (await recoverMessagesText(ctx, event, attempt).catch(() => null));
-  if (!text) return { ok: false, status: "could not recover reply batch", gone: false };
-  const body = ackWake(event, attempt, text);
+async function postAckWake(ctx: WriteContext, event: WatcherEvent, attempt: number) {
+  // A renewal can revoke text while another event posts or a recovery read is in flight.
+  let settings = deliverySettings(ctx, event, attempt);
+  if (settings?.include_text === 1 && settings.messages_text === null) {
+    await recoverMessagesText(ctx, event, attempt).catch(() => undefined);
+    settings = deliverySettings(ctx, event, attempt);
+  }
+  if (!settings) return null;
+  if (settings.include_text === 1 && !settings.messages_text) return { ok: false, status: "could not recover reply batch", gone: false };
+  const body = ackWake(event, attempt, settings.include_text === 1 ? settings.messages_text : null);
   try {
-    const response = await ctx.fetch(event.webhook_url, {
+    const response = await ctx.fetch(settings.webhook_url, {
       redirect: "error",
       method: "POST",
       signal: AbortSignal.any([...(ctx.signal ? [ctx.signal] : []), AbortSignal.timeout(webhookTimeoutMs)]),
@@ -1149,9 +1194,9 @@ function exhaustEvent(ctx: WriteContext, event: WatcherEvent, reason: string) {
 async function deliverDueEvents(ctx: WriteContext) {
   const outcome = { delivered: 0, exhausted: 0 };
   const due = ctx.sql
-    .exec<DueEvent>(
-      `SELECT e.*, w.webhook_url FROM watcher_events e JOIN watchers w ON w.id = e.watcher_id
-       WHERE e.state IN ${openStates} AND e.next_attempt_at <= ? ORDER BY e.next_attempt_at, e.created_at LIMIT ?`,
+    .exec<WatcherEvent>(
+      `SELECT e.* FROM watcher_events e JOIN watchers w ON w.id = e.watcher_id
+       WHERE w.enabled = 1 AND e.state IN ${openStates} AND e.next_attempt_at <= ? ORDER BY e.next_attempt_at, e.created_at LIMIT ?`,
       Date.now(),
       maxDeliveriesPerPoll,
     )
@@ -1175,6 +1220,7 @@ async function deliverDueEvents(ctx: WriteContext) {
       ).rowsWritten > 0;
     if (!claimed) continue;
     const response = await postAckWake(ctx, event, attempt);
+    if (!response) continue;
     const stillOpen = `watcher_id = ? AND event_key = ? AND attempts = ? AND state IN ${openStates}`;
     if (response.ok) {
       ctx.sql.exec(
