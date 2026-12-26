@@ -1,6 +1,6 @@
 [package]
 name = "imessage-mcp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Self-contained MCP server for Apple Messages: read chats, search, send and poll for new messages"
 license = "MIT"

@@ -1,6 +1,7 @@
 {
   "name": "apple-messages-v2",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "dependencies": {
     "apps": "0.0.1-beta.143"
