@@ -40,7 +40,8 @@ pub fn serve(port: u16) -> Result<(), String> {
 }
 
 fn read_token(path: &Path) -> Result<String, String> {
-    let metadata = std::fs::metadata(path).map_err(|error| format!("Cannot read the token file {}: {error}. Run `imessage-mcp install` to create it.", path.display()))?;
+    let metadata =
+        std::fs::metadata(path).map_err(|error| format!("Cannot read the token file {}: {error}. Run `imessage-mcp install` to create it.", path.display()))?;
     if metadata.permissions().mode() & 0o077 != 0 {
         return Err(format!("The token file {} must be readable by its owner only (chmod 600).", path.display()));
     }

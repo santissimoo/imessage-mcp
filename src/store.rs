@@ -14,7 +14,8 @@ use crate::typedstream::parse_attributed_body;
 
 const BUSY_TIMEOUT_SECONDS: u64 = 5;
 // Tapbacks are rows of their own; imsg hides them from history, search and watch.
-const NOT_A_REACTION: &str = "(m.associated_message_type IS NULL OR NOT (m.associated_message_type BETWEEN 2000 AND 2006 OR m.associated_message_type BETWEEN 3000 AND 3006))";
+const NOT_A_REACTION: &str =
+    "(m.associated_message_type IS NULL OR NOT (m.associated_message_type BETWEEN 2000 AND 2006 OR m.associated_message_type BETWEEN 3000 AND 3006))";
 // ROWID cursors follow physical messages, even when a row belongs to several chats.
 const CANONICAL_CHAT_ID: &str = "(SELECT MIN(chat_id) FROM chat_message_join WHERE message_id = m.ROWID)";
 const GROUP_CHAT_GUID_MARKER: &str = ";+;";
@@ -59,17 +60,12 @@ impl MessageStore {
     fn open_unchecked(path: &Path) -> rusqlite::Result<Self> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         connection.busy_timeout(std::time::Duration::from_secs(BUSY_TIMEOUT_SECONDS))?;
-        connection.create_scalar_function(
-            "imsg_search_text",
-            3,
-            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-            |context| {
-                let candidate: String = context.get(0)?;
-                let query: String = context.get(1)?;
-                let exact: i64 = context.get(2)?;
-                Ok(search_matches(&candidate, &query, exact != 0))
-            },
-        )?;
+        connection.create_scalar_function("imsg_search_text", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |context| {
+            let candidate: String = context.get(0)?;
+            let query: String = context.get(1)?;
+            let exact: i64 = context.get(2)?;
+            Ok(search_matches(&candidate, &query, exact != 0))
+        })?;
         let message_columns = table_columns(&connection, "message")?;
         let join_columns = table_columns(&connection, "chat_message_join")?;
         let has = |column: &str| message_columns.contains(column);
@@ -89,11 +85,8 @@ impl MessageStore {
     }
 
     pub fn list_chats(&self, limit: i64) -> Result<Vec<Value>, String> {
-        let (last_date, message_join) = if self.schema.has_join_message_date {
-            ("MAX(cmj.message_date)", "")
-        } else {
-            ("MAX(m.date)", "JOIN message m ON m.ROWID = cmj.message_id")
-        };
+        let (last_date, message_join) =
+            if self.schema.has_join_message_date { ("MAX(cmj.message_date)", "") } else { ("MAX(m.date)", "JOIN message m ON m.ROWID = cmj.message_id") };
         let sql = format!(
             "SELECT c.ROWID, IFNULL(NULLIF(c.display_name, ''), c.chat_identifier), IFNULL(c.chat_identifier, ''),
                     IFNULL(c.guid, ''), IFNULL(c.service_name, ''), {last_date} AS last_date
@@ -106,9 +99,7 @@ impl MessageStore {
         );
         let mut statement = self.connection.prepare(&sql).map_err(describe)?;
         let chats = statement
-            .query_map([limit], |row| {
-                Ok((row.get::<_, i64>(0)?, chat_json(row)?, row.get::<_, Option<i64>>(5)?))
-            })
+            .query_map([limit], |row| Ok((row.get::<_, i64>(0)?, chat_json(row)?, row.get::<_, Option<i64>>(5)?)))
             .map_err(describe)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(describe)?;
@@ -222,9 +213,7 @@ impl MessageStore {
     }
 
     pub fn max_rowid(&self) -> Result<i64, String> {
-        self.connection
-            .query_row("SELECT IFNULL(MAX(ROWID), 0) FROM message", [], |row| row.get(0))
-            .map_err(describe)
+        self.connection.query_row("SELECT IFNULL(MAX(ROWID), 0) FROM message", [], |row| row.get(0)).map_err(describe)
     }
 
     /// Messages with a ROWID above the cursor, oldest first: the query behind `imsg watch`.
@@ -251,7 +240,11 @@ impl MessageStore {
     }
 
     fn reaction_filter(&self) -> String {
-        if self.schema.has_reaction_columns { format!(" AND {NOT_A_REACTION}") } else { String::new() }
+        if self.schema.has_reaction_columns {
+            format!(" AND {NOT_A_REACTION}")
+        } else {
+            String::new()
+        }
     }
 
     fn select_list(&self, chat_id_column: &str) -> String {
@@ -270,11 +263,8 @@ impl MessageStore {
 
     fn messages(&self, sql: &str, bindings: Vec<SqlValue>, with_attachments: bool) -> Result<Vec<Value>, String> {
         let mut statement = self.connection.prepare(sql).map_err(describe)?;
-        let decoded = statement
-            .query_map(params_from_iter(bindings), decode_message)
-            .map_err(describe)?
-            .collect::<rusqlite::Result<Vec<Value>>>()
-            .map_err(describe)?;
+        let decoded =
+            statement.query_map(params_from_iter(bindings), decode_message).map_err(describe)?.collect::<rusqlite::Result<Vec<Value>>>().map_err(describe)?;
         if !with_attachments {
             return Ok(decoded);
         }
@@ -372,7 +362,11 @@ fn decode_message(row: &Row) -> rusqlite::Result<Value> {
 
 fn search_matches(candidate: &str, query: &str, exact: bool) -> bool {
     let (candidate, query) = (candidate.to_lowercase(), query.to_lowercase());
-    if exact { candidate == query } else { candidate.contains(&query) }
+    if exact {
+        candidate == query
+    } else {
+        candidate.contains(&query)
+    }
 }
 
 fn table_columns(connection: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {

@@ -53,12 +53,8 @@ impl Server {
     }
 
     fn start(database: &Path, workspace: Workspace) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_imessage-mcp"))
-            .env("IMESSAGE_MCP_DB", database)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child =
+            Command::new(env!("CARGO_BIN_EXE_imessage-mcp")).env("IMESSAGE_MCP_DB", database).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         Self { child, stdin, stdout, next_id: 0, _workspace: workspace }
@@ -126,7 +122,11 @@ fn write_fixture(path: &Path) {
     insert(4, DIRECT_CHAT, 1, false, Some("Loved \u{201c}Yes, trailhead at 8\u{201d}"), None, Some(TAPBACK_LOVE));
     insert(5, GROUP_CHAT, 2, false, Some("Photo from the summit"), None, None);
     insert(6, GROUP_CHAT, 1, false, Some("THERMOS check: who has it?"), None, None);
-    db.execute("INSERT INTO attachment VALUES (1, '~/Library/Messages/Attachments/synthetic/summit.heic', 'summit.heic', 'public.heic', 'image/heic', 2048, 0)", []).unwrap();
+    db.execute(
+        "INSERT INTO attachment VALUES (1, '~/Library/Messages/Attachments/synthetic/summit.heic', 'summit.heic', 'public.heic', 'image/heic', 2048, 0)",
+        [],
+    )
+    .unwrap();
     db.execute("INSERT INTO message_attachment_join VALUES (5, 1)", []).unwrap();
 }
 
@@ -149,7 +149,8 @@ fn texts(messages: &Value) -> Vec<&str> {
 #[test]
 fn initialize_and_list_tools() {
     let mut server = Server::with_fixture("tools");
-    let initialized = server.request("initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }));
+    let initialized =
+        server.request("initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }));
     assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(initialized["result"]["serverInfo"]["name"], "imessage-mcp");
 

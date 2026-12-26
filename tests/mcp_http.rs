@@ -80,7 +80,8 @@ impl Server {
 #[test]
 fn serves_mcp_over_http_to_a_caller_with_the_token() {
     let server = Server::start("mcp");
-    let initialized = server.rpc("initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }));
+    let initialized =
+        server.rpc("initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }));
     assert_eq!(initialized["result"]["serverInfo"]["name"], "imessage-mcp");
 
     let (notified, _) = server.post(Some(TOKEN), &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
@@ -112,7 +113,12 @@ fn refuses_to_start_when_the_token_file_is_readable_by_others() {
     let token_file = directory.join("token");
     std::fs::write(&token_file, TOKEN).unwrap();
     std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_imessage-mcp")).args(["serve", "--port", "0"]).env("IMESSAGE_MCP_TOKEN_FILE", &token_file).stdin(Stdio::null()).output().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_imessage-mcp"))
+        .args(["serve", "--port", "0"])
+        .env("IMESSAGE_MCP_TOKEN_FILE", &token_file)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("owner only"));
     std::fs::remove_dir_all(&directory).unwrap();

@@ -11,12 +11,7 @@ pub fn apple_nanos_to_iso(apple_nanos: i64) -> String {
     let millis = apple_nanos.rem_euclid(NANOS_PER_SECOND) / 1_000_000;
     let (year, month, day) = civil_from_days(unix_seconds.div_euclid(SECONDS_PER_DAY));
     let second_of_day = unix_seconds.rem_euclid(SECONDS_PER_DAY);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
-        second_of_day / 3600,
-        second_of_day % 3600 / 60,
-        second_of_day % 60
-    )
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z", second_of_day / 3600, second_of_day % 3600 / 60, second_of_day % 60)
 }
 
 /// Accepts `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS[.fff]]` with `Z` or a `+HH:MM` offset (UTC when omitted).

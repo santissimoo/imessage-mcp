@@ -23,11 +23,7 @@ pub fn install(port: u16) -> Result<(), String> {
     let domain = launchd_domain()?;
     // Fails when the agent is not loaded yet, which is the first install.
     let _ = Command::new(LAUNCHCTL).args(["bootout", &format!("{domain}/{LABEL}")]).output();
-    let loaded = Command::new(LAUNCHCTL)
-        .args(["bootstrap", &domain])
-        .arg(&plist)
-        .output()
-        .map_err(|error| format!("Cannot run {LAUNCHCTL}: {error}"))?;
+    let loaded = Command::new(LAUNCHCTL).args(["bootstrap", &domain]).arg(&plist).output().map_err(|error| format!("Cannot run {LAUNCHCTL}: {error}"))?;
     if !loaded.status.success() {
         return Err(format!("launchctl could not load {}: {}", plist.display(), String::from_utf8_lossy(&loaded.stderr).trim()));
     }
@@ -127,7 +123,9 @@ mod tests {
     #[test]
     fn plist_runs_the_binary_itself_in_serve_mode() {
         let plist = plist_contents(Path::new("/Users/sam/R&D/imessage-mcp"), 4321, Path::new("/Users/sam/Library/Logs/imessage-mcp.log"));
-        assert!(plist.contains("<array><string>/Users/sam/R&amp;D/imessage-mcp</string><string>serve</string><string>--port</string><string>4321</string></array>"));
+        assert!(
+            plist.contains("<array><string>/Users/sam/R&amp;D/imessage-mcp</string><string>serve</string><string>--port</string><string>4321</string></array>")
+        );
         assert!(plist.contains("<key>Label</key><string>io.github.santissimoo.imessage-mcp</string>"));
         assert!(plist.contains("<key>KeepAlive</key><true/>"));
     }
